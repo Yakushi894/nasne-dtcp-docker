@@ -16,6 +16,7 @@
   ジョブ詳細でライブ表示する (CLI は転送中にログを出さないため)。
 """
 
+import asyncio
 import hashlib
 import json
 import os
@@ -269,19 +270,133 @@ async def cached_devices():
     return {"devices": [], "cached_at": None}
 
 
-@app.get("/api/recordings")
-async def recordings(server: str):
-    try:
-        from pydtcpip import DLNAClient
+async def _fetch_recordings_live(server: str) -> list:
+    from pydtcpip import DLNAClient
 
-        async with DLNAClient(timeout=15.0) as dlna:
-            srv = await dlna.get_server(server)
-            items = []
-            async for r in srv.iter_recordings():
-                items.append(_serialize_recording(r))
-        return {"recordings": items, "error": None}
+    async with DLNAClient(timeout=15.0) as dlna:
+        srv = await dlna.get_server(server)
+        items = []
+        async for r in srv.iter_recordings():
+            items.append(_serialize_recording(r))
+    return items
+
+
+# ---------------------------------------------------------------- 番組一覧キャッシュ
+# 番組一覧の全件取得は遅いので /data にキャッシュし、2回目以降は即表示する。
+# キャッシュ表示時は裏で最新化し、UI は meta を見て差し替える。
+REC_CACHE_PATH = DATA_DIR / "recordings_cache.json"
+_rec_lock = threading.Lock()
+_rec_refreshing: set = set()
+
+
+def _load_rec_cache() -> dict:
+    try:
+        data = json.loads(REC_CACHE_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _save_rec_cache(cache: dict) -> None:
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        REC_CACHE_PATH.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _background_refresh_recordings(server: str) -> None:
+    with _rec_lock:
+        if server in _rec_refreshing:
+            return
+        _rec_refreshing.add(server)
+
+    def work():
+        try:
+            items = asyncio.run(_fetch_recordings_live(server))
+            cache = _load_rec_cache()
+            cache[server] = {"fetched_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                             "fetched_epoch": int(time.time()),
+                             "recordings": items}
+            _save_rec_cache(cache)
+        except Exception:
+            pass
+        finally:
+            with _rec_lock:
+                _rec_refreshing.discard(server)
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def _out_file_index() -> list:
+    """(stem, size) の一覧。/out 配下 (サブフォルダ含む) の .m2ts を走査する。"""
+    out = []
+    if OUT_DIR.is_dir():
+        for p in OUT_DIR.rglob("*.m2ts"):
+            try:
+                out.append((p.stem, p.stat().st_size))
+            except OSError:
+                pass
+    return out
+
+
+def _downloaded_state(rec: dict, index: list):
+    """保存済みファイル名の規則 (タイトル80字 - ID) で DL 済みを判定する。
+    戻り値: "yes" = DL済み / "diff" = 同名ファイルはあるがサイズ不一致 / None = 未DL"""
+    base = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", rec.get("title") or "").strip()[:80] or "recording"
+    rid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(rec.get("id") or ""))[:40]
+    stem = f"{base}-{rid}"
+    sizes = [sz for (st, sz) in index if st == stem or st.startswith(stem + "-")]
+    if not sizes:
+        return None
+    size = rec.get("size")
+    if size and size not in sizes:
+        return "diff"
+    return "yes"
+
+
+def _annotate_downloaded(items: list) -> list:
+    index = _out_file_index()
+    out = []
+    for it in items:
+        it = dict(it)
+        it["downloaded"] = _downloaded_state(it, index)
+        out.append(it)
+    return out
+
+
+@app.get("/api/recordings")
+async def recordings(server: str, force: int = 0):
+    cache = _load_rec_cache()
+    entry = cache.get(server)
+    if entry and not force:
+        # 前回取得から 60 秒以上空いていれば裏で最新化する
+        if int(time.time()) - int(entry.get("fetched_epoch") or 0) > 60:
+            _background_refresh_recordings(server)
+        return {"recordings": _annotate_downloaded(entry.get("recordings") or []),
+                "error": None, "source": "cache",
+                "fetched_at": entry.get("fetched_at"),
+                "refreshing": server in _rec_refreshing}
+    try:
+        items = await _fetch_recordings_live(server)
     except Exception as e:
         return {"recordings": [], "error": f"{type(e).__name__}: 番組一覧の取得に失敗しました"}
+    cache[server] = {"fetched_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                     "fetched_epoch": int(time.time()),
+                     "recordings": items}
+    _save_rec_cache(cache)
+    return {"recordings": _annotate_downloaded(items), "error": None,
+            "source": "live", "fetched_at": cache[server]["fetched_at"],
+            "refreshing": False}
+
+
+@app.get("/api/recordings/meta")
+async def recordings_meta(server: str):
+    entry = _load_rec_cache().get(server) or {}
+    return {"fetched_at": entry.get("fetched_at"),
+            "refreshing": server in _rec_refreshing}
 
 
 # ---------------------------------------------------------------- jobs

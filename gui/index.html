@@ -19,6 +19,8 @@
   #confirmBox { background: #fff0f0; border: 2px solid #c00; padding: .6em 1em; display: none; }
   #loginBox { display: none; border: 1px solid #888; padding: 1em; max-width: 420px; }
   .muted { color: #666; font-size: .85em; }
+  .dlbadge { background:#1f6f43; color:#fff; border-radius:3px; padding:0 5px; font-size:85%; white-space:nowrap; }
+  .dlbadge.warn { background:#b45309; }
 </style>
 </head>
 <body>
@@ -50,11 +52,13 @@
 
   <h2>番組一覧</h2>
   <p id="recMsg" class="muted">機器を選択すると録画一覧を表示します。</p>
+  <p><button onclick="loadRecordings(true)">一覧を再取得 (最新を取り直す)</button></p>
   <div id="recControls" style="display:none">
     <p>タイトル検索: <input type="text" id="searchBox" size="32" placeholder="例: 名探偵プリキュア！" oninput="renderRecordings()">
     <button id="searchBatchBtn" style="display:none" onclick="batchSearch()"></button>
     <span id="searchCount" class="muted"></span></p>
     <label><input type="checkbox" id="groupToggle" checked onchange="renderRecordings()"> シリーズで寄せて表示</label>
+    <label><input type="checkbox" id="hideDownloaded" onchange="renderRecordings()"> DL済みを隠す</label>
     <label><input type="checkbox" id="folderMode"> 一括DLでシリーズフォルダに分ける</label><br>
     <button onclick="batchSelected()">選択した番組を一括DL</button>
     <button onclick="batchAll()">全番組を一括DL</button>
@@ -172,19 +176,56 @@ function selectDevice(btn) {
 async function selectDeviceUrl(url, name) {
   selectedServer = url;
   selectedDeviceName = name;
-  document.getElementById("recMsg").textContent = "「" + selectedDeviceName + "」の番組を取得中…";
-  const res = await api("/api/recordings?server=" + encodeURIComponent(selectedServer));
+  await loadRecordings(false);
+}
+
+let recPollTimer = null;
+let recShownFetchedAt = null;
+
+async function loadRecordings(force) {
+  const msg = document.getElementById("recMsg");
+  msg.textContent = "「" + selectedDeviceName + "」の番組を取得中…";
+  const res = await api("/api/recordings?server=" + encodeURIComponent(selectedServer) + (force ? "&force=1" : ""));
   const data = await res.json();
   const el = document.getElementById("recList");
-  if (data.error) { document.getElementById("recMsg").textContent = data.error; el.innerHTML = ""; lastRecordings = []; return; }
+  if (data.error) { msg.textContent = data.error; el.innerHTML = ""; lastRecordings = []; return; }
   lastRecordings = data.recordings;
-  document.getElementById("recMsg").textContent = data.recordings.length + " 件";
+  recShownFetchedAt = data.fetched_at || null;
   document.getElementById("recControls").style.display = data.recordings.length ? "block" : "none";
+  if (data.source === "cache") {
+    msg.textContent = data.recordings.length + " 件 (前回取得 " + (data.fetched_at || "") + " の一覧を表示中・裏で更新しています)";
+    startRecPolling();
+  } else {
+    msg.textContent = data.recordings.length + " 件 (取得 " + (data.fetched_at || "") + ")";
+  }
   renderRecordings();
 }
 
+function startRecPolling() {
+  if (recPollTimer) clearInterval(recPollTimer);
+  let tries = 0;
+  recPollTimer = setInterval(async () => {
+    tries++;
+    if (tries > 40 || !selectedServer) { clearInterval(recPollTimer); recPollTimer = null; return; }
+    try {
+      const res = await api("/api/recordings/meta?server=" + encodeURIComponent(selectedServer));
+      const meta = await res.json();
+      if (meta.fetched_at && meta.fetched_at !== recShownFetchedAt) {
+        clearInterval(recPollTimer); recPollTimer = null;
+        loadRecordings(false);
+      } else if (!meta.refreshing && tries > 2) {
+        clearInterval(recPollTimer); recPollTimer = null;
+        document.getElementById("recMsg").textContent =
+          lastRecordings.length + " 件 (前回取得 " + (recShownFetchedAt || "") + " の一覧)";
+      }
+    } catch (e) { /* ignore */ }
+  }, 3000);
+}
+
 function recRow(r, idx) {
-  return "<tr><td><input type=\"checkbox\" class=\"recCheck\" data-idx=\"" + idx + "\"></td><td>" + esc(r.title) +
+  const badge = r.downloaded === "yes" ? ' <span class="dlbadge">DL済</span>'
+    : r.downloaded === "diff" ? ' <span class="dlbadge warn">DL済 (サイズ違い)</span>' : "";
+  return "<tr><td><input type=\"checkbox\" class=\"recCheck\" data-idx=\"" + idx + "\"></td><td>" + esc(r.title) + badge +
     "</td><td>" + esc(r.date ?? "不明") + "</td><td>" + esc(r.duration ?? "不明") +
     "</td><td>" + fmtSize(r.size) + "</td><td>" + (r.copies == null ? "不明" : esc(r.copies)) + "</td>" +
     '<td><button onclick="startStream(this)" data-id="' + esc(r.id) + '" data-title="' + esc(r.title) +
@@ -196,8 +237,10 @@ function recRow(r, idx) {
 
 function filteredEntries() {
   const term = document.getElementById("searchBox").value.trim();
+  const hideDl = document.getElementById("hideDownloaded").checked;
   return lastRecordings.map((r, idx) => [r, idx])
-    .filter(([r]) => !term || r.title.includes(term) || (r.series || "").includes(term));
+    .filter(([r]) => !term || r.title.includes(term) || (r.series || "").includes(term))
+    .filter(([r]) => !hideDl || r.downloaded !== "yes");
 }
 
 function renderRecordings() {
