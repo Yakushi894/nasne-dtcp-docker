@@ -22,7 +22,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.gui
-    image: yuichi894/nasne-dtcp-gui:1.0.7
+    image: yuichi894/nasne-dtcp-gui:1.0.8
     container_name: nasne-dtcp-gui
     network_mode: host
     environment:

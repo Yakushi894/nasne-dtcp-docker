@@ -513,7 +513,8 @@ def _run_job(job: Job, argv: list[str], stdout_path: Path | None) -> None:
     job.save_meta()
 
 
-def _run_batch_job(job: Job, server: str, items: list[dict], folder_mode: bool) -> None:
+def _run_batch_job(job: Job, server: str, items: list[dict], folder_mode: bool,
+                   folder_name: str = "") -> None:
     """一括DL: 番組を1本ずつ順番に実 Stream で保存するキュージョブ。
     取得済み (同名+同サイズ) はスキップ表示して飛ばし、1本失敗しても
     次へ進む。同名でサイズが違う場合は連番を付けて別ファイルにする。"""
@@ -522,7 +523,8 @@ def _run_batch_job(job: Job, server: str, items: list[dict], folder_mode: bool) 
     job.batch_total = len(items)
     job.save_meta()
     job.append_log(f"開始: batch 一括DL {len(items)} 件" +
-                   (" (シリーズフォルダ分け)" if folder_mode else ""))
+                   (f" (フォルダ: {folder_name})" if folder_name else
+                    " (シリーズフォルダ分け)" if folder_mode else ""))
     env = dict(os.environ, PYTHONUNBUFFERED="1")
     ok_n = skip_n = fail_n = 0
     for idx, item in enumerate(items, 1):
@@ -533,7 +535,15 @@ def _run_batch_job(job: Job, server: str, items: list[dict], folder_mode: bool) 
         job.batch_index = idx
         job.batch_current = title
         target_dir = OUT_DIR
-        if folder_mode:
+        if folder_name:
+            target_dir = OUT_DIR / _safe_dirname(folder_name)
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                job.append_log(f"[{idx}/{len(items)}] 失敗: フォルダを作成できませんでした: {target_dir.name}")
+                fail_n += 1
+                continue
+        elif folder_mode:
             target_dir = OUT_DIR / _safe_dirname(series_name(title))
             try:
                 target_dir.mkdir(parents=True, exist_ok=True)
@@ -606,6 +616,7 @@ class JobBody(BaseModel):
     confirm: bool = False
     items: list | None = None
     folder_mode: bool = False
+    folder_name: str = ""
 
 
 @app.post("/api/jobs")
@@ -633,7 +644,8 @@ async def create_job(body: JobBody):
             jobs[job.id] = job
         job.save_meta()
         threading.Thread(target=_run_batch_job,
-                         args=(job, body.server, items, bool(body.folder_mode)),
+                         args=(job, body.server, items, bool(body.folder_mode),
+                               str(body.folder_name or "")),
                          daemon=True).start()
         return {"job_id": job.id}
 

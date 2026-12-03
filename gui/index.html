@@ -51,6 +51,9 @@
   <h2>番組一覧</h2>
   <p id="recMsg" class="muted">機器を選択すると録画一覧を表示します。</p>
   <div id="recControls" style="display:none">
+    <p>タイトル検索: <input type="text" id="searchBox" size="32" placeholder="例: 名探偵プリキュア！" oninput="renderRecordings()">
+    <button id="searchBatchBtn" style="display:none" onclick="batchSearch()"></button>
+    <span id="searchCount" class="muted"></span></p>
     <label><input type="checkbox" id="groupToggle" checked onchange="renderRecordings()"> シリーズで寄せて表示</label>
     <label><input type="checkbox" id="folderMode"> 一括DLでシリーズフォルダに分ける</label><br>
     <button onclick="batchSelected()">選択した番組を一括DL</button>
@@ -191,15 +194,32 @@ function recRow(r, idx) {
     '" data-copies="' + (r.copies == null ? "不明" : esc(r.copies)) + '">Move</button></td></tr>';
 }
 
+function filteredEntries() {
+  const term = document.getElementById("searchBox").value.trim();
+  return lastRecordings.map((r, idx) => [r, idx])
+    .filter(([r]) => !term || r.title.includes(term) || (r.series || "").includes(term));
+}
+
 function renderRecordings() {
   const el = document.getElementById("recList");
+  const term = document.getElementById("searchBox").value.trim();
+  const entries = filteredEntries();
+  const sBtn = document.getElementById("searchBatchBtn");
+  if (term) {
+    sBtn.style.display = "inline";
+    sBtn.textContent = "検索結果を一括DL (フォルダ: " + term + ")";
+    document.getElementById("searchCount").textContent = entries.length + " 件ヒット";
+  } else {
+    sBtn.style.display = "none";
+    document.getElementById("searchCount").textContent = "";
+  }
   if (!lastRecordings.length) { el.innerHTML = ""; return; }
   const head = "<table><tr><th><input type=\"checkbox\" id=\"checkAll\" onchange=\"toggleAllChecks(this)\"></th>" +
     "<th>タイトル</th><th>日時</th><th>長さ</th><th>サイズ目安</th><th>コピー残数</th><th>操作</th></tr>";
   let html = head;
   if (document.getElementById("groupToggle").checked) {
     const groups = new Map();
-    lastRecordings.forEach((r, idx) => {
+    entries.forEach(([r, idx]) => {
       const key = r.series || r.title;
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push([r, idx]);
@@ -210,7 +230,7 @@ function renderRecordings() {
       for (const [r, idx] of items) html += recRow(r, idx);
     }
   } else {
-    lastRecordings.forEach((r, idx) => { html += recRow(r, idx); });
+    entries.forEach(([r, idx]) => { html += recRow(r, idx); });
   }
   el.innerHTML = html + "</table>";
 }
@@ -221,9 +241,10 @@ function toggleAllChecks(box) {
 function toItem(r) {
   return {recording_id: r.id, title: r.title, size: (r.size == null ? null : Number(r.size))};
 }
-function startBatch(items, folderMode) {
+function startBatch(items, folderMode, folderName) {
   if (!items.length) { alert("対象の番組がありません"); return; }
-  postJob({kind: "batch", server: selectedServer, items: items, folder_mode: !!folderMode});
+  postJob({kind: "batch", server: selectedServer, items: items,
+           folder_mode: !!folderMode, folder_name: folderName || ""});
 }
 function batchSelected() {
   const idxs = [...document.querySelectorAll(".recCheck:checked")].map(c => Number(c.dataset.idx));
@@ -235,6 +256,11 @@ function batchAll() {
 function batchSeries(btn) {
   const name = btn.dataset.series;
   startBatch(lastRecordings.filter(r => (r.series || r.title) === name).map(toItem), true);
+}
+function batchSearch() {
+  const term = document.getElementById("searchBox").value.trim();
+  if (!term) return;
+  startBatch(filteredEntries().map(([r]) => toItem(r)), true, term);
 }
 
 async function postJob(body) {
