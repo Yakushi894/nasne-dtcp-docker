@@ -50,6 +50,13 @@
 
   <h2>番組一覧</h2>
   <p id="recMsg" class="muted">機器を選択すると録画一覧を表示します。</p>
+  <div id="recControls" style="display:none">
+    <label><input type="checkbox" id="groupToggle" checked onchange="renderRecordings()"> シリーズで寄せて表示</label>
+    <label><input type="checkbox" id="folderMode"> 一括DLでシリーズフォルダに分ける</label><br>
+    <button onclick="batchSelected()">選択した番組を一括DL</button>
+    <button onclick="batchAll()">全番組を一括DL</button>
+    <span class="muted">一括DLは Stream 方式のみ (コピー回数は消費しません)。取得済み (同名+同サイズ) は「スキップ」と表示して飛ばします。</span>
+  </div>
   <div id="recList"></div>
 
   <div id="confirmBox">
@@ -72,6 +79,7 @@ let selectedServer = null;
 let selectedDeviceName = "";
 let pendingMove = null;
 let selectedJob = null;
+let lastRecordings = [];
 
 async function api(path, opts) {
   const res = await fetch(path, opts);
@@ -112,8 +120,8 @@ async function init() {
         ? (c.ok ? '<span class="ok">あり / ' + esc(c.detail) + "</span>"
                 : '<span class="err">あり / ' + esc(c.detail) + " (証明書 " + esc(c.cert_hex_len) + "桁, 秘密鍵 " + esc(c.key_hex_len) + "桁)</span>")
         : '<span class="err">なし</span>') +
-      "<br>/data 書込: " + (st.data_writable ? "OK" : '<span class="err">不可</span>') +
-      " / 書き出し先 書込: " + (st.out_writable ? "OK" : '<span class="err">不可</span>');
+      "<br>/data 割り当て元: " + esc(st.data_mount || "不明") + " / 書込: " + (st.data_writable ? "OK" : '<span class="err">不可</span>') +
+      "<br>書き出し先 割り当て元: " + esc(st.out_mount || "不明") + " / 書込: " + (st.out_writable ? "OK" : '<span class="err">不可</span>');
     document.getElementById("candList").textContent =
       st.candidates.length ? st.candidates.join(", ") : "(なし)";
   } catch (e) { /* login表示済み */ }
@@ -142,17 +150,68 @@ async function selectDevice(btn) {
   const res = await api("/api/recordings?server=" + encodeURIComponent(selectedServer));
   const data = await res.json();
   const el = document.getElementById("recList");
-  if (data.error) { document.getElementById("recMsg").textContent = data.error; el.innerHTML = ""; return; }
+  if (data.error) { document.getElementById("recMsg").textContent = data.error; el.innerHTML = ""; lastRecordings = []; return; }
+  lastRecordings = data.recordings;
   document.getElementById("recMsg").textContent = data.recordings.length + " 件";
-  el.innerHTML = "<table><tr><th>タイトル</th><th>日時</th><th>長さ</th><th>サイズ目安</th><th>コピー残数</th><th>操作</th></tr>" +
-    data.recordings.map(r =>
-      "<tr><td>" + esc(r.title) + "</td><td>" + esc(r.date ?? "不明") + "</td><td>" + esc(r.duration ?? "不明") +
-      "</td><td>" + fmtSize(r.size) + "</td><td>" + (r.copies == null ? "不明" : esc(r.copies)) + "</td>" +
-      '<td><button onclick="startStream(this)" data-id="' + esc(r.id) + '" data-title="' + esc(r.title) +
-      '" data-size="' + (r.size ?? "") + '">Stream保存</button>' +
-      '<button class="move" onclick="askMove(this)" data-id="' + esc(r.id) + '" data-title="' + esc(r.title) +
-      '" data-size="' + (r.size ?? "") +
-      '" data-copies="' + (r.copies == null ? "不明" : esc(r.copies)) + '">Move</button></td></tr>').join("") + "</table>";
+  document.getElementById("recControls").style.display = data.recordings.length ? "block" : "none";
+  renderRecordings();
+}
+
+function recRow(r, idx) {
+  return "<tr><td><input type=\"checkbox\" class=\"recCheck\" data-idx=\"" + idx + "\"></td><td>" + esc(r.title) +
+    "</td><td>" + esc(r.date ?? "不明") + "</td><td>" + esc(r.duration ?? "不明") +
+    "</td><td>" + fmtSize(r.size) + "</td><td>" + (r.copies == null ? "不明" : esc(r.copies)) + "</td>" +
+    '<td><button onclick="startStream(this)" data-id="' + esc(r.id) + '" data-title="' + esc(r.title) +
+    '" data-size="' + (r.size ?? "") + '">Stream保存</button>' +
+    '<button class="move" onclick="askMove(this)" data-id="' + esc(r.id) + '" data-title="' + esc(r.title) +
+    '" data-size="' + (r.size ?? "") +
+    '" data-copies="' + (r.copies == null ? "不明" : esc(r.copies)) + '">Move</button></td></tr>';
+}
+
+function renderRecordings() {
+  const el = document.getElementById("recList");
+  if (!lastRecordings.length) { el.innerHTML = ""; return; }
+  const head = "<table><tr><th><input type=\"checkbox\" id=\"checkAll\" onchange=\"toggleAllChecks(this)\"></th>" +
+    "<th>タイトル</th><th>日時</th><th>長さ</th><th>サイズ目安</th><th>コピー残数</th><th>操作</th></tr>";
+  let html = head;
+  if (document.getElementById("groupToggle").checked) {
+    const groups = new Map();
+    lastRecordings.forEach((r, idx) => {
+      const key = r.series || r.title;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push([r, idx]);
+    });
+    for (const [name, items] of groups) {
+      html += '<tr><td colspan="7" style="background:#eef"><strong>' + esc(name) + "</strong> (" + items.length + " 件) " +
+        '<button onclick="batchSeries(this)" data-series="' + esc(name) + '">このシリーズを一括DL (フォルダ分け)</button></td></tr>';
+      for (const [r, idx] of items) html += recRow(r, idx);
+    }
+  } else {
+    lastRecordings.forEach((r, idx) => { html += recRow(r, idx); });
+  }
+  el.innerHTML = html + "</table>";
+}
+
+function toggleAllChecks(box) {
+  document.querySelectorAll(".recCheck").forEach(c => { c.checked = box.checked; });
+}
+function toItem(r) {
+  return {recording_id: r.id, title: r.title, size: (r.size == null ? null : Number(r.size))};
+}
+function startBatch(items, folderMode) {
+  if (!items.length) { alert("対象の番組がありません"); return; }
+  postJob({kind: "batch", server: selectedServer, items: items, folder_mode: !!folderMode});
+}
+function batchSelected() {
+  const idxs = [...document.querySelectorAll(".recCheck:checked")].map(c => Number(c.dataset.idx));
+  startBatch(idxs.map(i => toItem(lastRecordings[i])), document.getElementById("folderMode").checked);
+}
+function batchAll() {
+  startBatch(lastRecordings.map(toItem), document.getElementById("folderMode").checked);
+}
+function batchSeries(btn) {
+  const name = btn.dataset.series;
+  startBatch(lastRecordings.filter(r => (r.series || r.title) === name).map(toItem), true);
 }
 
 async function postJob(body) {
@@ -234,7 +293,12 @@ async function viewJob(id, quiet) {
   if (!res.ok) return;
   const j = await res.json();
   const pg = document.getElementById("jobProgress");
-  if ((j.kind === "stream" || j.kind === "move") && j.status === "running" && j.progress) {
+  if (j.kind === "batch" && j.status === "running" && j.progress) {
+    pg.textContent = "一括DL: " + (j.progress.batch_index || 0) + "/" + (j.progress.batch_total || 0) +
+      " 本目 " + (j.progress.batch_current || "") + " ・ 転送中: " + fmtMB(j.progress.size) + " 受信 ・ " +
+      (j.progress.rate / 1e6).toFixed(1) + " MB/s ・ 経過 " + fmtElapsed(j.progress.elapsed) +
+      (j.progress.percent != null ? " ・ " + j.progress.percent.toFixed(1) + "%" : "");
+  } else if ((j.kind === "stream" || j.kind === "move") && j.status === "running" && j.progress) {
     pg.textContent = "転送中: " + fmtMB(j.progress.size) + " 受信 ・ " +
       (j.progress.rate / 1e6).toFixed(1) + " MB/s ・ 経過 " + fmtElapsed(j.progress.elapsed) +
       (j.progress.percent != null ? " ・ " + j.progress.percent.toFixed(1) + "%" : "");

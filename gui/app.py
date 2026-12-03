@@ -111,6 +111,57 @@ def candidates_list() -> list[str]:
     return sorted(p.name for p in d.glob("*.env"))
 
 
+def mount_source(path: Path) -> str | None:
+    """/proc/self/mountinfo から、そのパスの割り当て元 (ホスト側パス) を引く。
+    bind マウントでは root フィールドにホスト側の実パスが載ることが多い。
+    引けない場合は None。"""
+    try:
+        lines = Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    target = str(path)
+    best = None
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        root, mount_point = parts[3], parts[4]
+        mp = mount_point.replace("\\040", " ")
+        if target == mp or target.startswith(mp.rstrip("/") + "/"):
+            if best is None or len(mp) > len(best[0]):
+                best = (mp, root.replace("\\040", " "))
+    if best is None:
+        return None
+    root = best[1]
+    if not root.startswith("/") or root == "/":
+        return None
+    if best[0] != target:
+        root = root.rstrip("/") + target[len(best[0]):]
+    return root
+
+
+# 話数・日付・マークなど「回ごとの部分」を落としてシリーズ名を推定する。
+# タイトル文字列ベースのヒューリスティクスであり、表記ゆれは寄せきれない。
+_EPISODE_PATTERNS = [
+    r"[＃#♯]\s*[0-9０-９]+",
+    r"第\s*[0-9０-９]+\s*[話回夜幕]",
+    r"その\s*[0-9０-９]+",
+    r"\([0-9０-９]{1,2}/[0-9０-９]{1,2}\)",
+    r"（[0-9０-９]{1,2}月[0-9０-９]{1,2}日）",
+    r"[0-9０-９]{4}年[0-9０-９]{1,2}月[0-9０-９]{1,2}日",
+]
+
+
+def series_name(title: str) -> str:
+    s = title or ""
+    for pat in _EPISODE_PATTERNS:
+        s = re.sub(pat, " ", s)
+    s = re.sub(r"[🈑🈚🈯🈲🈳🈴🈵🈶🈷🈸🈹🈺]", " ", s)
+    s = re.sub(r"[\s　・:：\-―#＃]+$", "", s.strip())
+    s = re.sub(r"\s+", " ", s).strip()
+    return s or (title or "(無題)").strip()
+
+
 @app.get("/api/status")
 async def status():
     return {
@@ -119,6 +170,8 @@ async def status():
         "candidates": candidates_list(),
         "data_writable": os.access(DATA_DIR, os.W_OK),
         "out_writable": os.access(OUT_DIR, os.W_OK),
+        "data_mount": mount_source(DATA_DIR),
+        "out_mount": mount_source(OUT_DIR),
         "port": GUI_PORT,
     }
 
@@ -158,6 +211,7 @@ def _serialize_recording(r) -> dict:
     return {
         "id": r.id,
         "title": r.title or "(無題)",
+        "series": series_name(r.title or ""),
         "date": getattr(r, "date", None),
         "duration": getattr(r, "duration", None),
         "channel": getattr(r, "channel_name", None),
@@ -226,11 +280,15 @@ class Job:
         self.log: deque[str] = deque(maxlen=500)
         self.filename = None
         self._file_lock = threading.Lock()
-        # 転送進捗 (stream / move のみ。メモリ上のみで永続化しない)
+        # 転送進捗 (stream / move / batch のみ。メモリ上のみで永続化しない)
         self.total_size = None
         self.progress_size = 0
         self.progress_rate = 0.0
         self.progress_elapsed = 0.0
+        # 一括DL の全体進捗
+        self.batch_index = 0
+        self.batch_total = 0
+        self.batch_current = ""
 
     @property
     def meta_path(self) -> Path:
@@ -316,6 +374,32 @@ def _safe_filename(title: str, recording_id: str) -> str:
     if (OUT_DIR / name).exists():
         name = f"{base}-{rid}-{time.strftime('%Y%m%d%H%M%S')}.m2ts"
     return name
+
+
+def _plain_filename(title: str, recording_id: str) -> str:
+    """一括DL 用の決定的なファイル名 (衝突時の連番付けはしない)。"""
+    base = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", title).strip()[:80] or "recording"
+    rid = re.sub(r"[^A-Za-z0-9_.-]+", "_", recording_id)[:40]
+    return f"{base}-{rid}.m2ts"
+
+
+def _numbered_path(target_dir: Path, name: str) -> Path:
+    """同名ファイルがある場合に -2, -3 と連番を付けたパスを返す。"""
+    p = target_dir / name
+    if not p.exists():
+        return p
+    stem, suffix = name[:-5], name[-5:]  # .m2ts
+    n = 2
+    while True:
+        p = target_dir / f"{stem}-{n}{suffix}"
+        if not p.exists():
+            return p
+        n += 1
+
+
+def _safe_dirname(name: str) -> str:
+    s = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", name).strip()[:60]
+    return s or "series"
 
 
 def _file_size(targets: list[Path]) -> int:
@@ -404,6 +488,89 @@ def _run_job(job: Job, argv: list[str], stdout_path: Path | None) -> None:
     job.save_meta()
 
 
+def _run_batch_job(job: Job, server: str, items: list[dict], folder_mode: bool) -> None:
+    """一括DL: 番組を1本ずつ順番に実 Stream で保存するキュージョブ。
+    取得済み (同名+同サイズ) はスキップ表示して飛ばし、1本失敗しても
+    次へ進む。同名でサイズが違う場合は連番を付けて別ファイルにする。"""
+    job.status = "running"
+    job.started = time.strftime("%Y-%m-%d %H:%M:%S")
+    job.batch_total = len(items)
+    job.save_meta()
+    job.append_log(f"開始: batch 一括DL {len(items)} 件" +
+                   (" (シリーズフォルダ分け)" if folder_mode else ""))
+    env = dict(os.environ, PYTHONUNBUFFERED="1")
+    ok_n = skip_n = fail_n = 0
+    for idx, item in enumerate(items, 1):
+        title = str(item.get("title") or "(無題)")
+        rid = str(item.get("recording_id") or "")
+        raw_size = item.get("size")
+        size = raw_size if isinstance(raw_size, int) and raw_size > 0 else None
+        job.batch_index = idx
+        job.batch_current = title
+        target_dir = OUT_DIR
+        if folder_mode:
+            target_dir = OUT_DIR / _safe_dirname(series_name(title))
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                job.append_log(f"[{idx}/{len(items)}] 失敗: フォルダを作成できませんでした: {target_dir.name}")
+                fail_n += 1
+                continue
+        name = _plain_filename(title, rid)
+        dest = target_dir / name
+        if dest.exists():
+            if size is not None and dest.stat().st_size == size:
+                job.append_log(f"[{idx}/{len(items)}] スキップ (取得済み): {title}")
+                skip_n += 1
+                continue
+            if size is None:
+                job.append_log(f"[{idx}/{len(items)}] スキップ (取得済み・サイズ不明のため名前のみで判定): {title}")
+                skip_n += 1
+                continue
+            dest = _numbered_path(target_dir, name)
+            job.append_log(f"[{idx}/{len(items)}] 同名・異サイズのため連番ファイルで保存します: {dest.name}")
+        job.append_log(f"[{idx}/{len(items)}] 保存中: {title}")
+        job.total_size = size
+        job.progress_size = 0
+        job.progress_rate = 0.0
+        argv = ["pydtcpip", "--data-dir", str(DATA_DIR),
+                "stream", "--server", server, "--id", rid]
+        rc = 1
+        try:
+            with open(dest, "wb") as out_f:
+                proc = subprocess.Popen(argv, cwd=str(OUT_DIR), env=env,
+                                        stdout=out_f, stderr=subprocess.PIPE,
+                                        text=True, errors="replace")
+                threading.Thread(target=_watch_progress, args=(job, proc, [dest]),
+                                 daemon=True).start()
+                assert proc.stderr is not None
+                for line in proc.stderr:
+                    job.append_log(line.rstrip("\n"))
+                rc = proc.wait()
+        except Exception as e:
+            job.append_log(f"実行エラー: {type(e).__name__}")
+            rc = 1
+        got = dest.stat().st_size if dest.exists() else 0
+        if rc == 0 and got > 0:
+            job.append_log(f"[{idx}/{len(items)}] 保存完了: {dest.name} ({got} bytes)")
+            ok_n += 1
+        else:
+            job.append_log(f"[{idx}/{len(items)}] 失敗: {title} (rc={rc}, 受信 {got} bytes)")
+            try:
+                if dest.exists():
+                    dest.unlink()
+                    job.append_log("不完全なファイルは削除しました (再実行で取り直せます)")
+            except OSError:
+                pass
+            fail_n += 1
+    job.returncode = 0 if fail_n == 0 else 1
+    job.status = "done" if fail_n == 0 else "failed"
+    job.append_log(f"一括DL サマリ: 成功 {ok_n} / スキップ {skip_n} / 失敗 {fail_n}")
+    job.append_log(f"終了: {job.status} (rc={job.returncode})")
+    job.finished = time.strftime("%Y-%m-%d %H:%M:%S")
+    job.save_meta()
+
+
 class JobBody(BaseModel):
     kind: str
     server: str = ""
@@ -412,14 +579,38 @@ class JobBody(BaseModel):
     copies: object = None
     size: object = None
     confirm: bool = False
+    items: list | None = None
+    folder_mode: bool = False
 
 
 @app.post("/api/jobs")
 async def create_job(body: JobBody):
-    if body.kind not in ("stream", "move", "credtest"):
+    if body.kind not in ("stream", "move", "credtest", "batch"):
         raise HTTPException(status_code=400, detail="不明なジョブ種別です")
     if not body.server:
         raise HTTPException(status_code=400, detail="機器 (server) が未選択です")
+
+    if body.kind == "batch":
+        items = []
+        for it in (body.items or []):
+            if not isinstance(it, dict) or not it.get("recording_id"):
+                continue
+            sz = it.get("size")
+            items.append({
+                "recording_id": str(it["recording_id"]),
+                "title": str(it.get("title") or "(無題)"),
+                "size": sz if isinstance(sz, int) and sz > 0 else None,
+            })
+        if not items:
+            raise HTTPException(status_code=400, detail="一括DLの対象がありません")
+        job = Job("batch", f"一括DL {len(items)} 件")
+        with jobs_lock:
+            jobs[job.id] = job
+        job.save_meta()
+        threading.Thread(target=_run_batch_job,
+                         args=(job, body.server, items, bool(body.folder_mode)),
+                         daemon=True).start()
+        return {"job_id": job.id}
 
     if body.kind == "credtest":
         if not candidates_list():
@@ -497,6 +688,9 @@ async def get_job(job_id: str):
                 "total": job.total_size,
                 "percent": (min(100.0, job.progress_size * 100.0 / job.total_size)
                             if job.total_size else None),
+                "batch_index": job.batch_index,
+                "batch_total": job.batch_total,
+                "batch_current": job.batch_current,
             }}
 
 
