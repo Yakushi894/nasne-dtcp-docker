@@ -1,0 +1,33 @@
+services:
+  nasne:
+    build: .
+    image: nasne-dtcp:latest
+    container_name: nasne-dtcp
+    # 必須: SSDP/DLNA 発見はマルチキャスト + UDP 1900/57000 を使う。
+    # bridge では nasne が見つからないので host ネットワークにする。
+    # -> Linux / Synology (Container Manager) 前提。Windows Docker Desktop では発見が不安定。
+    network_mode: host
+    stdin_open: true
+    tty: true
+    volumes:
+      # credentials.env と srm.bin (自動保存) の置き場
+      - ./data:/data
+      # 救出先 .m2ts / .xml / .metadata.json
+      - ./recordings:/out
+    working_dir: /out
+
+  # Web GUI (ボタン+ログ型)。http://<ホスト>:8580/ で開く。
+  # GUI_TOKEN はルートの .env で設定する (data/credentials.env とは別物)。
+  gui:
+    build:
+      context: .
+      dockerfile: Dockerfile.gui
+    image: yuichi894/nasne-dtcp-gui:1.0.5
+    container_name: nasne-dtcp-gui
+    network_mode: host
+    environment:
+      - GUI_PORT=8580
+      - GUI_TOKEN=${GUI_TOKEN:-}
+    volumes:
+      - ./data:/data
+      - ./recordings:/out

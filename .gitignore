@@ -1,0 +1,28 @@
+# === 秘密情報: 絶対にコミットしない ===
+# DTCP 機器証明書・秘密鍵 (data/credentials.env.example の雛形だけは可)
+data/*
+!data/.gitkeep
+!data/credentials.env.example
+# 実トークン入りの .env (雛形 .env.example は可)
+.env
+# 総当たり候補・SRM・ジョブ履歴は data/ 配下ごと除外済みだが念のため個別にも指定
+**/candidates/
+**/srm.bin
+**/jobs/
+**/credtest_progress.json
+
+# 救出した番組データ
+recordings/*
+!recordings/.gitkeep
+*.m2ts
+*.ts
+
+# 配布物・作業ファイル
+*.zip
+__pycache__/
+*.pyc
+.DS_Store
+
+# GitHub コネクタの同期記録
+*.muse-github-snapshot-sync.json
+*.muse-github-snapshot-sync.json.tmp-*

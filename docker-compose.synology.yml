@@ -1,0 +1,13 @@
+# Synology Container Manager 用・CLI 版の最小構成
+# - build / stdin_open / tty / container_name / working_dir を全部外してある
+#   (GUI のプロジェクト検証で弾かれやすい要素の切り分け用)
+# - CLI 版の公開イメージは無いので、image: は各自でビルド/ push したものに
+#   読み替えること (Dockerfile からビルドできる)
+# - パスは設置場所に合わせて書き換えること (相対パスではなく絶対パス)
+services:
+  nasne:
+    image: yuichi894/nasne-dtcp:latest
+    network_mode: host
+    volumes:
+      - /volume1/docker/nasne-dtcp/data:/data
+      - /volume1/docker/nasne-dtcp/recordings:/out

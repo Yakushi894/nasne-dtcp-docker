@@ -1,0 +1,15 @@
+# Synology Container Manager (本番 DS1621) 用・Web GUI 版
+# アクセス: http://<DS1621のIP>:8580/
+# GUI_TOKEN を使う場合は、このファイルと同じフォルダに .env を置いて
+#   GUI_TOKEN=<好きな文字列>
+# と書く (credentials.env とは別物なので混ぜないこと)
+services:
+  gui:
+    image: yuichi894/nasne-dtcp-gui:1.0.5
+    network_mode: host
+    environment:
+      - GUI_PORT=8580
+      - GUI_TOKEN=${GUI_TOKEN:-}
+    volumes:
+      - /volume1/docker/nasne-dtcp/data:/data
+      - /volume1/docker/nasne-dtcp/recordings:/out

@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nasne-dtcp GUI</title>
+<style>
+  body { font-family: sans-serif; margin: 1em auto; max-width: 1100px; padding: 0 1em; }
+  h1 { font-size: 1.3em; } h2 { font-size: 1.05em; border-bottom: 2px solid #888; padding-bottom: .2em; }
+  .warn { background: #ffe9a8; border: 1px solid #c90; padding: .5em 1em; margin: .5em 0; }
+  .err { color: #b00; } .ok { color: #070; }
+  table { border-collapse: collapse; width: 100%; } th, td { border: 1px solid #bbb; padding: .3em .5em; font-size: .9em; }
+  button { margin: .2em; padding: .35em .9em; cursor: pointer; }
+  button.move { background: #fdd; }
+  #console { background: #111; color: #0f0; padding: .6em; height: 260px; overflow-y: auto; white-space: pre-wrap; font-family: monospace; font-size: .82em; }
+  .badge { padding: .05em .5em; border-radius: .6em; background: #ddd; font-size: .85em; }
+  .badge.running { background: #adf; } .badge.done { background: #afa; } .badge.failed { background: #faa; }
+  .badge.interrupted { background: #fc9; } .badge.queued { background: #ddd; }
+  #confirmBox { background: #fff0f0; border: 2px solid #c00; padding: .6em 1em; display: none; }
+  #loginBox { display: none; border: 1px solid #888; padding: 1em; max-width: 420px; }
+  .muted { color: #666; font-size: .85em; }
+</style>
+</head>
+<body>
+<h1>nasne-dtcp GUI</h1>
+<div id="banner"></div>
+
+<div id="loginBox">
+  <p>ログインが必要です。GUI_TOKEN を入力してください。</p>
+  <input type="password" id="tokenInput" size="32">
+  <button onclick="doLogin()">ログイン</button>
+  <p id="loginMsg" class="err"></p>
+</div>
+
+<div id="main" style="display:none">
+  <h2>設定</h2>
+  <div id="statusBox">読み込み中…</div>
+  <p>
+    credentials 候補 (<span class="muted">/data/candidates/*.env、ファイル名のみ表示</span>):
+    <span id="candList">-</span><br>
+    <button onclick="startCredtest()">総当たりテスト開始</button>
+    <button onclick="resetCredtestProgress()">総当たり進捗リセット</button>
+    <span class="muted">選択中の機器に対して、通常保存と同じ実 Stream で判定します (データが流れ始めたら成功、コピー回数は消費しません)。Move は使いません。</span><br>
+    <span id="credProgress" class="muted">総当たり進捗: -</span>
+  </p>
+
+  <h2>機器</h2>
+  <p><button onclick="discover()">機器を発見する</button> <span id="discMsg"></span></p>
+  <div id="deviceList"></div>
+
+  <h2>番組一覧</h2>
+  <p id="recMsg" class="muted">機器を選択すると録画一覧を表示します。</p>
+  <div id="recList"></div>
+
+  <div id="confirmBox">
+    <p><strong>Move の確認</strong></p>
+    <p id="confirmText"></p>
+    <p class="err">Move はコピー回数を1つ消費します。残りが最終Moveのみの番組は、元の録画が削除され復元できません。</p>
+    <label><input type="checkbox" id="confirmCheck"> 内容を理解して Move を実行します</label><br>
+    <button class="move" onclick="doMove()">Move 実行</button>
+    <button onclick="cancelMove()">キャンセル</button>
+  </div>
+
+  <h2>ジョブ / コンソール</h2>
+  <div id="jobList"></div>
+  <div id="jobProgress" class="muted" style="margin:.3em 0"></div>
+  <div id="console">ジョブを選択するとログを表示します。</div>
+</div>
+
+<script>
+let selectedServer = null;
+let selectedDeviceName = "";
+let pendingMove = null;
+let selectedJob = null;
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  if (res.status === 401) { showLogin(); throw new Error("unauthorized"); }
+  return res;
+}
+function showLogin() {
+  document.getElementById("loginBox").style.display = "block";
+  document.getElementById("main").style.display = "none";
+}
+async function doLogin() {
+  const token = document.getElementById("tokenInput").value;
+  const res = await fetch("/api/login", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({token})});
+  if (res.ok) { document.getElementById("loginBox").style.display = "none"; init(); }
+  else document.getElementById("loginMsg").textContent = "トークンが違います";
+}
+
+function fmtSize(n) {
+  if (n == null) return "不明";
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + " GB";
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + " MB";
+  return n + " B";
+}
+function esc(s) { return String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+
+async function init() {
+  try {
+    const res = await api("/api/status");
+    const st = await res.json();
+    document.getElementById("main").style.display = "block";
+    if (!st.token_required) {
+      document.getElementById("banner").innerHTML =
+        '<div class="warn">警告: GUI_TOKEN が未設定のため、認証なしで開放されています。LAN 内でのみ利用してください。</div>';
+    }
+    const c = st.credentials;
+    document.getElementById("statusBox").innerHTML =
+      "credentials.env: " + (c.exists
+        ? (c.ok ? '<span class="ok">あり / ' + esc(c.detail) + "</span>"
+                : '<span class="err">あり / ' + esc(c.detail) + " (証明書 " + esc(c.cert_hex_len) + "桁, 秘密鍵 " + esc(c.key_hex_len) + "桁)</span>")
+        : '<span class="err">なし</span>') +
+      "<br>/data 書込: " + (st.data_writable ? "OK" : '<span class="err">不可</span>') +
+      " / 書き出し先 書込: " + (st.out_writable ? "OK" : '<span class="err">不可</span>');
+    document.getElementById("candList").textContent =
+      st.candidates.length ? st.candidates.join(", ") : "(なし)";
+  } catch (e) { /* login表示済み */ }
+  refreshJobs();
+}
+
+async function discover() {
+  const msg = document.getElementById("discMsg");
+  msg.textContent = "発見中… (最大で十数秒かかります)";
+  const res = await api("/api/discover");
+  const data = await res.json();
+  msg.textContent = data.error || (data.devices.length + " 台見つかりました");
+  const el = document.getElementById("deviceList");
+  if (!data.devices.length) { el.innerHTML = ""; return; }
+  el.innerHTML = "<table><tr><th>名前</th><th>メーカー</th><th>モデル</th><th>description URL</th><th></th></tr>" +
+    data.devices.map(d =>
+      "<tr><td>" + esc(d.name) + "</td><td>" + esc(d.manufacturer) + "</td><td>" + esc(d.model) +
+      "</td><td>" + esc(d.description_url) + "</td>" +
+      '<td><button onclick="selectDevice(this)" data-url="' + esc(d.description_url) + '" data-name="' + esc(d.name) + '">選択</button></td></tr>').join("") + "</table>";
+}
+
+async function selectDevice(btn) {
+  selectedServer = btn.dataset.url;
+  selectedDeviceName = btn.dataset.name;
+  document.getElementById("recMsg").textContent = "「" + selectedDeviceName + "」の番組を取得中…";
+  const res = await api("/api/recordings?server=" + encodeURIComponent(selectedServer));
+  const data = await res.json();
+  const el = document.getElementById("recList");
+  if (data.error) { document.getElementById("recMsg").textContent = data.error; el.innerHTML = ""; return; }
+  document.getElementById("recMsg").textContent = data.recordings.length + " 件";
+  el.innerHTML = "<table><tr><th>タイトル</th><th>日時</th><th>長さ</th><th>サイズ目安</th><th>コピー残数</th><th>操作</th></tr>" +
+    data.recordings.map(r =>
+      "<tr><td>" + esc(r.title) + "</td><td>" + esc(r.date ?? "不明") + "</td><td>" + esc(r.duration ?? "不明") +
+      "</td><td>" + fmtSize(r.size) + "</td><td>" + (r.copies == null ? "不明" : esc(r.copies)) + "</td>" +
+      '<td><button onclick="startStream(this)" data-id="' + esc(r.id) + '" data-title="' + esc(r.title) +
+      '" data-size="' + (r.size ?? "") + '">Stream保存</button>' +
+      '<button class="move" onclick="askMove(this)" data-id="' + esc(r.id) + '" data-title="' + esc(r.title) +
+      '" data-size="' + (r.size ?? "") +
+      '" data-copies="' + (r.copies == null ? "不明" : esc(r.copies)) + '">Move</button></td></tr>').join("") + "</table>";
+}
+
+async function postJob(body) {
+  const res = await api("/api/jobs", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  const data = await res.json();
+  if (!res.ok) { alert(data.detail || "ジョブ投入に失敗しました"); return; }
+  selectedJob = data.job_id;
+  refreshJobs();
+}
+
+function startStream(btn) {
+  postJob({kind: "stream", server: selectedServer, recording_id: btn.dataset.id, title: btn.dataset.title,
+           size: btn.dataset.size ? Number(btn.dataset.size) : null});
+}
+function askMove(btn) {
+  pendingMove = {recording_id: btn.dataset.id, title: btn.dataset.title, copies: btn.dataset.copies,
+                 size: btn.dataset.size ? Number(btn.dataset.size) : null};
+  document.getElementById("confirmText").textContent =
+    "番組: " + pendingMove.title + " / コピー残数: " + pendingMove.copies;
+  document.getElementById("confirmCheck").checked = false;
+  document.getElementById("confirmBox").style.display = "block";
+}
+function cancelMove() { pendingMove = null; document.getElementById("confirmBox").style.display = "none"; }
+function doMove() {
+  if (!document.getElementById("confirmCheck").checked) { alert("確認チェックが必要です"); return; }
+  postJob({kind: "move", server: selectedServer, recording_id: pendingMove.recording_id,
+           title: pendingMove.title, copies: pendingMove.copies, size: pendingMove.size, confirm: true});
+  cancelMove();
+}
+function startCredtest() {
+  if (!selectedServer) { alert("先に機器を選択してください"); return; }
+  postJob({kind: "credtest", server: selectedServer});
+}
+async function refreshCredProgress() {
+  try {
+    const res = await api("/api/credtest/progress");
+    const p = await res.json();
+    const el = document.getElementById("credProgress");
+    if (!p.exists) {
+      el.textContent = "総当たり進捗: なし (次回は最初から試します)";
+    } else if (!p.matches_current) {
+      el.textContent = "総当たり進捗: 前回の進捗は候補構成が変わったため無効です (次回は自動リセットして最初から試します)";
+    } else {
+      el.textContent = "総当たり進捗: " + p.tried + " / " + p.total_candidates +
+        " 件 NG 済み (最終更新 " + (p.updated || "-") + ") — 次回は続きから再開します";
+    }
+  } catch (e) { /* ignore */ }
+}
+async function resetCredtestProgress() {
+  const res = await api("/api/credtest/reset", {method: "POST"});
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { alert(data.detail || "リセットに失敗しました"); return; }
+  refreshCredProgress();
+}
+
+async function refreshJobs() {
+  try {
+    const res = await api("/api/jobs");
+    const data = await res.json();
+    document.getElementById("jobList").innerHTML = data.jobs.map(j =>
+      '<p><span class="badge ' + esc(j.status) + '">' + esc(j.status) + "</span> " +
+      esc(j.created) + " [" + esc(j.kind) + "] " + esc(j.title) +
+      ' <button onclick="viewJob(\'' + j.id + '\')">ログ</button></p>').join("") || '<p class="muted">ジョブなし</p>';
+    if (selectedJob) viewJob(selectedJob, true);
+  } catch (e) { /* ignore */ }
+  refreshCredProgress();
+}
+function fmtMB(bytes) {
+  const mb = bytes / 1e6;
+  return (mb >= 100 ? Math.round(mb).toLocaleString("ja-JP") : mb.toFixed(1)) + " MB";
+}
+function fmtElapsed(sec) {
+  const s = Math.floor(sec);
+  return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0");
+}
+async function viewJob(id, quiet) {
+  selectedJob = id;
+  const res = await api("/api/jobs/" + id);
+  if (!res.ok) return;
+  const j = await res.json();
+  const pg = document.getElementById("jobProgress");
+  if ((j.kind === "stream" || j.kind === "move") && j.status === "running" && j.progress) {
+    pg.textContent = "転送中: " + fmtMB(j.progress.size) + " 受信 ・ " +
+      (j.progress.rate / 1e6).toFixed(1) + " MB/s ・ 経過 " + fmtElapsed(j.progress.elapsed) +
+      (j.progress.percent != null ? " ・ " + j.progress.percent.toFixed(1) + "%" : "");
+  } else {
+    pg.textContent = "";
+  }
+  const el = document.getElementById("console");
+  el.textContent = j.log.join("\n");
+  el.scrollTop = el.scrollHeight;
+}
+
+init();
+setInterval(refreshJobs, 2000);
+</script>
+</body>
+</html>

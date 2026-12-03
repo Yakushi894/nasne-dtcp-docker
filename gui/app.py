@@ -1,0 +1,564 @@
+"""nasne-dtcp Web GUI (ボタン+ログ型 MVP)。
+
+- 認証: GUI_TOKEN 環境変数が設定されていればログイン必須 (Cookie / Bearer)。
+  未設定なら警告付きで開放する (LAN 内利用前提)。
+- 機器発見・番組一覧は pydtcpip ライブラリで取得する。
+- 転送 (Stream 保存 / Move) と credentials 総当たり特定は CLI / 専用スクリプトの
+  サブプロセスをジョブとして実行し、ログをポーリング表示する。
+- credentials.env の中身 (証明書・秘密鍵) は画面・ログに絶対に出さない。
+  設定表示は「有無と桁数チェック結果」だけ。
+- ジョブのメタ情報とログは /data/jobs/ に永続化し、再起動後に読み戻す
+  (実行中だったジョブは interrupted 表示。再実行はしない)。
+- credtest の判定進捗は /data/credtest_progress.json に保存され、
+  次回は NG 済み候補をスキップして再開する (credtest.py 側で管理)。
+- Stream / Move ジョブは出力ファイルのサイズをポーリングして転送進捗
+  (受信量・速度・経過時間、総サイズが分かれば進捗率) を保持し、
+  ジョブ詳細でライブ表示する (CLI は転送中にログを出さないため)。
+"""
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from collections import deque
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel
+
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
+OUT_DIR = Path(os.environ.get("OUT_DIR", "/out"))
+GUI_TOKEN = os.environ.get("GUI_TOKEN", "")
+GUI_PORT = int(os.environ.get("GUI_PORT", "8580"))
+COOKIE_NAME = "nasne_gui_token"
+BASE_DIR = Path(__file__).resolve().parent
+
+app = FastAPI(title="nasne-dtcp GUI")
+
+
+# ---------------------------------------------------------------- auth
+def is_authed(request: Request) -> bool:
+    if not GUI_TOKEN:
+        return True
+    if request.cookies.get(COOKIE_NAME) == GUI_TOKEN:
+        return True
+    auth = request.headers.get("authorization", "")
+    return auth == f"Bearer {GUI_TOKEN}"
+
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    if GUI_TOKEN and request.url.path.startswith("/api/") and request.url.path != "/api/login":
+        if not is_authed(request):
+            return JSONResponse({"detail": "unauthorized"}, status_code=401)
+    return await call_next(request)
+
+
+class LoginBody(BaseModel):
+    token: str
+
+
+@app.post("/api/login")
+async def login(body: LoginBody):
+    if not GUI_TOKEN:
+        return {"ok": True, "token_required": False}
+    if body.token != GUI_TOKEN:
+        raise HTTPException(status_code=403, detail="トークンが違います")
+    resp = JSONResponse({"ok": True, "token_required": True})
+    resp.set_cookie(COOKIE_NAME, GUI_TOKEN, httponly=True, samesite="lax")
+    return resp
+
+
+# ---------------------------------------------------------------- status
+HEX = set("0123456789abcdefABCDEF")
+
+
+def credentials_status() -> dict:
+    path = DATA_DIR / "credentials.env"
+    if not path.exists():
+        return {"exists": False, "ok": False, "cert_hex_len": None, "key_hex_len": None,
+                "detail": "credentials.env がありません"}
+    cert_len = key_len = None
+    cert_hex = key_hex = False
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if line.startswith("PYDTCPIP_CERTIFICATE="):
+                v = line.split("=", 1)[1].strip()
+                cert_len, cert_hex = len(v), bool(v) and all(c in HEX for c in v)
+            elif line.startswith("PYDTCPIP_PRIVATE_KEY="):
+                v = line.split("=", 1)[1].strip()
+                key_len, key_hex = len(v), bool(v) and all(c in HEX for c in v)
+    except OSError:
+        return {"exists": True, "ok": False, "cert_hex_len": None, "key_hex_len": None,
+                "detail": "credentials.env を読めませんでした"}
+    ok = cert_len == 176 and cert_hex and key_len == 40 and key_hex
+    detail = "形式OK (証明書176桁 / 秘密鍵40桁)" if ok else "桁数または16進形式が不正です"
+    return {"exists": True, "ok": ok, "cert_hex_len": cert_len, "key_hex_len": key_len,
+            "detail": detail}
+
+
+def candidates_list() -> list[str]:
+    d = DATA_DIR / "candidates"
+    if not d.is_dir():
+        return []
+    return sorted(p.name for p in d.glob("*.env"))
+
+
+@app.get("/api/status")
+async def status():
+    return {
+        "token_required": bool(GUI_TOKEN),
+        "credentials": credentials_status(),
+        "candidates": candidates_list(),
+        "data_writable": os.access(DATA_DIR, os.W_OK),
+        "out_writable": os.access(OUT_DIR, os.W_OK),
+        "port": GUI_PORT,
+    }
+
+
+# ---------------------------------------------------------------- discover / recordings
+def _protection_value(pv):
+    if pv is None:
+        return None
+    if isinstance(pv, (int, float, str)):
+        return pv
+    v = getattr(pv, "value", None)
+    if v is not None:
+        return v
+    if getattr(pv, "is_unlimited", False):
+        return "無制限"
+    return None
+
+
+def _serialize_recording(r) -> dict:
+    res = getattr(r, "original_resource", None)
+    if res is None and getattr(r, "resources", None):
+        res = r.resources[0]
+    size = None
+    if res is not None:
+        for attr in ("cleartext_size", "size"):
+            try:
+                v = getattr(res, attr, None)
+            except Exception:
+                v = None
+            if isinstance(v, (int, float)) and v > 0:
+                size = int(v)
+                break
+    copies = None
+    prot = getattr(r, "protection", None)
+    if prot is not None:
+        copies = _protection_value(getattr(prot, "remaining_copy_count", None))
+    return {
+        "id": r.id,
+        "title": r.title or "(無題)",
+        "date": getattr(r, "date", None),
+        "duration": getattr(r, "duration", None),
+        "channel": getattr(r, "channel_name", None),
+        "size": size,
+        "copies": copies,
+        "write_status": str(getattr(r, "write_status", "") or ""),
+    }
+
+
+@app.get("/api/discover")
+async def discover():
+    try:
+        from pydtcpip import DLNAClient
+
+        async with DLNAClient(timeout=10.0) as dlna:
+            servers = await dlna.discover(timeout=8.0)
+        devices = []
+        for s in servers:
+            d = s.description
+            profile = getattr(s, "profile", None)
+            devices.append({
+                "name": d.friendly_name,
+                "manufacturer": d.manufacturer,
+                "model": d.model_name,
+                "description_url": d.location,
+                "profile": getattr(profile, "name", None) or (str(profile) if profile else None),
+            })
+        return {"devices": devices, "error": None}
+    except Exception as e:
+        return {"devices": [], "error": f"{type(e).__name__}: 機器発見に失敗しました"}
+
+
+@app.get("/api/recordings")
+async def recordings(server: str):
+    try:
+        from pydtcpip import DLNAClient
+
+        async with DLNAClient(timeout=15.0) as dlna:
+            srv = await dlna.get_server(server)
+            items = []
+            async for r in srv.iter_recordings():
+                items.append(_serialize_recording(r))
+        return {"recordings": items, "error": None}
+    except Exception as e:
+        return {"recordings": [], "error": f"{type(e).__name__}: 番組一覧の取得に失敗しました"}
+
+
+# ---------------------------------------------------------------- jobs
+# ジョブは /data/jobs/<id>.json (メタ) と <id>.log (ログ追記) に永続化する。
+# 起動時に読み戻すので、コンテナを再作成しても履歴とログが残る。
+# 前回起動時に queued / running のまま終わっていたジョブは interrupted
+# として表示する (自動再実行はしない)。
+JOBS_DIR = DATA_DIR / "jobs"
+
+
+class Job:
+    def __init__(self, kind: str, title: str, job_id: str | None = None):
+        self.id = job_id or uuid.uuid4().hex[:12]
+        self.kind = kind
+        self.title = title
+        self.status = "queued"
+        self.returncode = None
+        self.created = time.strftime("%Y-%m-%d %H:%M:%S")
+        self.started = None
+        self.finished = None
+        self.log: deque[str] = deque(maxlen=500)
+        self.filename = None
+        self._file_lock = threading.Lock()
+        # 転送進捗 (stream / move のみ。メモリ上のみで永続化しない)
+        self.total_size = None
+        self.progress_size = 0
+        self.progress_rate = 0.0
+        self.progress_elapsed = 0.0
+
+    @property
+    def meta_path(self) -> Path:
+        return JOBS_DIR / f"{self.id}.json"
+
+    @property
+    def log_path(self) -> Path:
+        return JOBS_DIR / f"{self.id}.log"
+
+    def save_meta(self) -> None:
+        try:
+            JOBS_DIR.mkdir(parents=True, exist_ok=True)
+            data = {
+                "id": self.id, "kind": self.kind, "title": self.title,
+                "status": self.status, "returncode": self.returncode,
+                "created": self.created, "started": self.started,
+                "finished": self.finished, "filename": self.filename,
+            }
+            tmp = self.meta_path.with_name(self.meta_path.name + ".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(tmp, self.meta_path)
+        except OSError:
+            pass  # 永続化できなくてもジョブ自体はメモリで続行する
+
+    def append_log(self, line: str) -> None:
+        self.log.append(line)
+        try:
+            JOBS_DIR.mkdir(parents=True, exist_ok=True)
+            with self._file_lock:
+                with open(self.log_path, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+        except OSError:
+            pass
+
+
+jobs: dict[str, Job] = {}
+jobs_lock = threading.Lock()
+
+
+def _load_persisted_jobs() -> None:
+    """起動時に /data/jobs から過去ジョブを読み戻す。"""
+    try:
+        meta_files = sorted(JOBS_DIR.glob("*.json"))
+    except OSError:
+        return
+    metas = []
+    for f in meta_files:
+        try:
+            metas.append(json.loads(f.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+    metas.sort(key=lambda m: str(m.get("created", "")))
+    for meta in metas:
+        if not meta.get("id") or not meta.get("kind"):
+            continue
+        job = Job(str(meta["kind"]), str(meta.get("title", "")), job_id=str(meta["id"]))
+        job.status = str(meta.get("status", "done"))
+        job.returncode = meta.get("returncode")
+        job.created = str(meta.get("created", job.created))
+        job.started = meta.get("started")
+        job.finished = meta.get("finished")
+        job.filename = meta.get("filename")
+        try:
+            lines = job.log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        job.log = deque(lines[-500:], maxlen=500)
+        if job.status in ("queued", "running"):
+            job.status = "interrupted"
+            job.finished = job.finished or time.strftime("%Y-%m-%d %H:%M:%S")
+            job.append_log("中断: GUI の再起動によりジョブは中断されました (自動再実行はしません)")
+            job.save_meta()
+        jobs[job.id] = job
+
+
+_load_persisted_jobs()
+
+
+def _safe_filename(title: str, recording_id: str) -> str:
+    base = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", title).strip()[:80] or "recording"
+    rid = re.sub(r"[^A-Za-z0-9_.-]+", "_", recording_id)[:40]
+    name = f"{base}-{rid}.m2ts"
+    if (OUT_DIR / name).exists():
+        name = f"{base}-{rid}-{time.strftime('%Y%m%d%H%M%S')}.m2ts"
+    return name
+
+
+def _file_size(targets: list[Path]) -> int:
+    size = 0
+    for t in targets:
+        try:
+            if t.exists():
+                size = max(size, t.stat().st_size)
+        except OSError:
+            pass
+    return size
+
+
+def _watch_progress(job: Job, proc: subprocess.Popen, targets: list[Path]) -> None:
+    """転送中ジョブの出力ファイル (.part 含む) をポーリングし、
+    累計受信サイズと直近数秒の平均速度をジョブに保持する。
+    pydtcpip CLI は認証完了後、転送中はログを出さないため、これが
+    「動いているか」を示す唯一の手がかりになる。"""
+    started = time.monotonic()
+    samples: deque[tuple[float, int]] = deque()
+    while True:
+        size = _file_size(targets)
+        now = time.monotonic()
+        if samples and size < samples[-1][1]:
+            samples.clear()  # ファイルが作り直されたら計測をリセット
+        samples.append((now, size))
+        while len(samples) > 2 and now - samples[0][0] > 6.0:
+            samples.popleft()
+        job.progress_size = size
+        job.progress_elapsed = now - started
+        if len(samples) >= 2:
+            dt = samples[-1][0] - samples[0][0]
+            if dt > 0:
+                job.progress_rate = (samples[-1][1] - samples[0][1]) / dt
+        if proc.poll() is not None:
+            break
+        time.sleep(1.5)
+
+
+def _run_job(job: Job, argv: list[str], stdout_path: Path | None) -> None:
+    job.status = "running"
+    job.started = time.strftime("%Y-%m-%d %H:%M:%S")
+    job.save_meta()
+    job.append_log(f"開始: {job.kind} {job.title}")
+    env = dict(os.environ, PYTHONUNBUFFERED="1")
+    out_f = None
+    try:
+        if stdout_path is not None:
+            out_f = open(stdout_path, "wb")
+            proc = subprocess.Popen(argv, cwd=str(OUT_DIR), env=env,
+                                    stdout=out_f, stderr=subprocess.PIPE,
+                                    text=True, errors="replace")
+        else:
+            proc = subprocess.Popen(argv, cwd=str(OUT_DIR), env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, errors="replace")
+        assert proc.stderr is not None or proc.stdout is not None
+        stream = proc.stderr if stdout_path is not None else proc.stdout
+        targets: list[Path] = []
+        if stdout_path is not None:
+            targets = [stdout_path]
+        elif job.filename:
+            targets = [OUT_DIR / job.filename, OUT_DIR / (job.filename + ".part")]
+        if job.kind in ("stream", "move") and targets:
+            threading.Thread(target=_watch_progress, args=(job, proc, targets),
+                             daemon=True).start()
+        for line in stream:  # type: ignore[union-attr]
+            job.append_log(line.rstrip("\n"))
+        job.returncode = proc.wait()
+        if stdout_path is not None:
+            out_f.close()
+            size = stdout_path.stat().st_size if stdout_path.exists() else 0
+            job.append_log(f"保存: {stdout_path.name} ({size} bytes)")
+            if job.returncode == 0 and size == 0:
+                job.returncode = 1
+                job.append_log("失敗: 0 バイトしか受信できませんでした")
+        job.status = "done" if job.returncode == 0 else "failed"
+    except Exception as e:
+        job.status = "failed"
+        job.append_log(f"実行エラー: {type(e).__name__}")
+    finally:
+        if out_f is not None and not out_f.closed:
+            out_f.close()
+    job.append_log(f"終了: {job.status} (rc={job.returncode})")
+    job.finished = time.strftime("%Y-%m-%d %H:%M:%S")
+    job.save_meta()
+
+
+class JobBody(BaseModel):
+    kind: str
+    server: str = ""
+    recording_id: str = ""
+    title: str = ""
+    copies: object = None
+    size: object = None
+    confirm: bool = False
+
+
+@app.post("/api/jobs")
+async def create_job(body: JobBody):
+    if body.kind not in ("stream", "move", "credtest"):
+        raise HTTPException(status_code=400, detail="不明なジョブ種別です")
+    if not body.server:
+        raise HTTPException(status_code=400, detail="機器 (server) が未選択です")
+
+    if body.kind == "credtest":
+        if not candidates_list():
+            raise HTTPException(status_code=400, detail="候補がありません (/data/candidates/*.env)")
+        job = Job("credtest", "credentials 総当たり特定")
+        # cwd が /out になるため -m gui.credtest は使わずスクリプトを直接指定する
+        argv = [sys.executable, str(BASE_DIR / "credtest.py"), "--server", body.server]
+        with jobs_lock:
+            jobs[job.id] = job
+        job.save_meta()
+        threading.Thread(target=_run_job, args=(job, argv, None), daemon=True).start()
+        return {"job_id": job.id}
+
+    if not body.recording_id:
+        raise HTTPException(status_code=400, detail="番組 (recording_id) が未選択です")
+    if body.kind == "move" and not body.confirm:
+        raise HTTPException(status_code=400,
+                            detail="Move は確認チェックが必須です (コピー回数を消費します)")
+
+    try:
+        total_size = int(body.size) if body.size else None
+    except (TypeError, ValueError):
+        total_size = None
+    if total_size is not None and total_size <= 0:
+        total_size = None
+
+    base = ["pydtcpip", "--data-dir", str(DATA_DIR)]
+    if body.kind == "stream":
+        filename = _safe_filename(body.title, body.recording_id)
+        job = Job("stream", body.title)
+        job.filename = filename
+        job.total_size = total_size
+        argv = base + ["stream", "--server", body.server, "--id", body.recording_id]
+        stdout_path: Path | None = OUT_DIR / filename
+    else:  # move
+        filename = _safe_filename(body.title, body.recording_id)
+        job = Job("move", body.title)
+        job.filename = filename
+        job.total_size = total_size
+        argv = base + ["move", filename, "--server", body.server, "--id", body.recording_id, "--yes"]
+        stdout_path = None
+    with jobs_lock:
+        jobs[job.id] = job
+    job.save_meta()
+    threading.Thread(target=_run_job, args=(job, argv, stdout_path), daemon=True).start()
+    return {"job_id": job.id}
+
+
+@app.get("/api/jobs")
+async def list_jobs():
+    with jobs_lock:
+        items = list(jobs.values())
+    return {"jobs": [
+        {"id": j.id, "kind": j.kind, "title": j.title, "status": j.status,
+         "returncode": j.returncode, "created": j.created, "started": j.started,
+         "finished": j.finished, "filename": j.filename}
+        for j in reversed(items)
+    ]}
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_job(job_id: str):
+    with jobs_lock:
+        job = jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="ジョブがありません")
+    return {"id": job.id, "kind": job.kind, "title": job.title, "status": job.status,
+            "returncode": job.returncode, "created": job.created,
+            "started": job.started, "finished": job.finished,
+            "filename": job.filename, "log": list(job.log),
+            "progress": {
+                "size": job.progress_size,
+                "rate": job.progress_rate,
+                "elapsed": job.progress_elapsed,
+                "total": job.total_size,
+                "percent": (min(100.0, job.progress_size * 100.0 / job.total_size)
+                            if job.total_size else None),
+            }}
+
+
+# ---------------------------------------------------------------- credtest progress
+CREDTEST_PROGRESS_PATH = DATA_DIR / "credtest_progress.json"
+
+
+def _candidates_fingerprint() -> str:
+    """候補集合の指紋。credtest.py の candidates_fingerprint と同一方式。"""
+    h = hashlib.sha256()
+    for name in candidates_list():
+        p = DATA_DIR / "candidates" / name
+        try:
+            st = p.stat()
+            h.update(f"{p.name}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+        except OSError:
+            h.update(f"{p.name}\0?\0?\n".encode())
+    return h.hexdigest()
+
+
+@app.get("/api/credtest/progress")
+async def credtest_progress():
+    cands = candidates_list()
+    base = {"exists": False, "matches_current": False, "total_candidates": len(cands),
+            "tried": 0, "ng_names": [], "updated": None, "server": None}
+    try:
+        data = json.loads(CREDTEST_PROGRESS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return base
+    if not isinstance(data, dict):
+        return base
+    results = data.get("results") or {}
+    ng_names = sorted(n for n, r in results.items()
+                      if isinstance(r, dict) and r.get("result") == "NG")
+    base.update({
+        "exists": True,
+        "matches_current": data.get("fingerprint") == _candidates_fingerprint(),
+        "tried": len(ng_names),
+        "ng_names": ng_names,
+        "updated": data.get("updated"),
+        "server": data.get("server"),
+    })
+    return base
+
+
+@app.post("/api/credtest/reset")
+async def credtest_reset():
+    with jobs_lock:
+        running = any(j.kind == "credtest" and j.status in ("queued", "running")
+                      for j in jobs.values())
+    if running:
+        raise HTTPException(status_code=400, detail="総当たりの実行中はリセットできません")
+    try:
+        CREDTEST_PROGRESS_PATH.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        raise HTTPException(status_code=500, detail="進捗ファイルを削除できませんでした")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- page
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    return (BASE_DIR / "index.html").read_text(encoding="utf-8")
