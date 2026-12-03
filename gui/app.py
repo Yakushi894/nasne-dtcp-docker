@@ -239,9 +239,34 @@ async def discover():
                 "description_url": d.location,
                 "profile": getattr(profile, "name", None) or (str(profile) if profile else None),
             })
+        if devices:
+            # 見つかった機器を記憶し、次回は発見を待たずに表示できるようにする。
+            # 0 件のときはキャッシュを消さない (一時的な発見失敗で記憶を失わないため)。
+            try:
+                DATA_DIR.mkdir(parents=True, exist_ok=True)
+                DEVICES_PATH.write_text(json.dumps(
+                    {"devices": devices, "cached_at": time.strftime("%Y-%m-%d %H:%M:%S")},
+                    ensure_ascii=False), encoding="utf-8")
+            except OSError:
+                pass
         return {"devices": devices, "error": None}
     except Exception as e:
         return {"devices": [], "error": f"{type(e).__name__}: 機器発見に失敗しました"}
+
+
+DEVICES_PATH = DATA_DIR / "devices.json"
+
+
+@app.get("/api/devices")
+async def cached_devices():
+    """前回の発見結果 (キャッシュ)。2回目以降はこれで即選択できる。"""
+    try:
+        data = json.loads(DEVICES_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("devices"), list):
+            return {"devices": data["devices"], "cached_at": data.get("cached_at")}
+    except (OSError, ValueError):
+        pass
+    return {"devices": [], "cached_at": None}
 
 
 @app.get("/api/recordings")

@@ -120,12 +120,23 @@ async function init() {
         ? (c.ok ? '<span class="ok">あり / ' + esc(c.detail) + "</span>"
                 : '<span class="err">あり / ' + esc(c.detail) + " (証明書 " + esc(c.cert_hex_len) + "桁, 秘密鍵 " + esc(c.key_hex_len) + "桁)</span>")
         : '<span class="err">なし</span>') +
-      "<br>/data 割り当て元: " + esc(st.data_mount || "不明") + " / 書込: " + (st.data_writable ? "OK" : '<span class="err">不可</span>') +
-      "<br>書き出し先 割り当て元: " + esc(st.out_mount || "不明") + " / 書込: " + (st.out_writable ? "OK" : '<span class="err">不可</span>');
+      "<br>/data 割り当て元: " + esc(st.data_mount || "不明") + " 書込: " + (st.data_writable ? "OK" : '<span class="err">不可</span>') +
+      "<br>/out 書き出し先 割り当て元: " + esc(st.out_mount || "不明") + " 書込: " + (st.out_writable ? "OK" : '<span class="err">不可</span>');
     document.getElementById("candList").textContent =
       st.candidates.length ? st.candidates.join(", ") : "(なし)";
+    loadCachedDevices();
   } catch (e) { /* login表示済み */ }
   refreshJobs();
+}
+
+function renderDevices(devices) {
+  const el = document.getElementById("deviceList");
+  if (!devices.length) { el.innerHTML = ""; return; }
+  el.innerHTML = "<table><tr><th>名前</th><th>メーカー</th><th>モデル</th><th>description URL</th><th></th></tr>" +
+    devices.map(d =>
+      "<tr><td>" + esc(d.name) + "</td><td>" + esc(d.manufacturer) + "</td><td>" + esc(d.model) +
+      "</td><td>" + esc(d.description_url) + "</td>" +
+      '<td><button onclick="selectDevice(this)" data-url="' + esc(d.description_url) + '" data-name="' + esc(d.name) + '">選択</button></td></tr>').join("") + "</table>";
 }
 
 async function discover() {
@@ -134,18 +145,30 @@ async function discover() {
   const res = await api("/api/discover");
   const data = await res.json();
   msg.textContent = data.error || (data.devices.length + " 台見つかりました");
-  const el = document.getElementById("deviceList");
-  if (!data.devices.length) { el.innerHTML = ""; return; }
-  el.innerHTML = "<table><tr><th>名前</th><th>メーカー</th><th>モデル</th><th>description URL</th><th></th></tr>" +
-    data.devices.map(d =>
-      "<tr><td>" + esc(d.name) + "</td><td>" + esc(d.manufacturer) + "</td><td>" + esc(d.model) +
-      "</td><td>" + esc(d.description_url) + "</td>" +
-      '<td><button onclick="selectDevice(this)" data-url="' + esc(d.description_url) + '" data-name="' + esc(d.name) + '">選択</button></td></tr>').join("") + "</table>";
+  renderDevices(data.devices);
 }
 
-async function selectDevice(btn) {
-  selectedServer = btn.dataset.url;
-  selectedDeviceName = btn.dataset.name;
+async function loadCachedDevices() {
+  try {
+    const res = await api("/api/devices");
+    const data = await res.json();
+    if (!data.devices || !data.devices.length) return;
+    renderDevices(data.devices);
+    document.getElementById("discMsg").textContent =
+      "前回発見した機器を表示しています (" + (data.cached_at || "-") + ")。再検索はボタンから";
+    if (data.devices.length === 1) {
+      selectDeviceUrl(data.devices[0].description_url, data.devices[0].name);
+    }
+  } catch (e) { /* ignore */ }
+}
+
+function selectDevice(btn) {
+  selectDeviceUrl(btn.dataset.url, btn.dataset.name);
+}
+
+async function selectDeviceUrl(url, name) {
+  selectedServer = url;
+  selectedDeviceName = name;
   document.getElementById("recMsg").textContent = "「" + selectedDeviceName + "」の番組を取得中…";
   const res = await api("/api/recordings?server=" + encodeURIComponent(selectedServer));
   const data = await res.json();
