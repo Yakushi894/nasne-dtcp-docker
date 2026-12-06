@@ -21,6 +21,7 @@
   .muted { color: #666; font-size: .85em; }
   .dlbadge { background:#1f6f43; color:#fff; border-radius:3px; padding:0 5px; font-size:85%; white-space:nowrap; }
   .dlbadge.warn { background:#b45309; }
+  #hideDlBtn.active { background:#1f6f43; color:#fff; }
 </style>
 </head>
 <body>
@@ -58,10 +59,10 @@
     <button id="searchBatchBtn" style="display:none" onclick="batchSearch()"></button>
     <span id="searchCount" class="muted"></span></p>
     <label><input type="checkbox" id="groupToggle" checked onchange="renderRecordings()"> シリーズで寄せて表示</label>
-    <label><input type="checkbox" id="hideDownloaded" onchange="renderRecordings()"> DL済みを隠す</label>
     <label><input type="checkbox" id="folderMode"> 一括DLでシリーズフォルダに分ける</label><br>
     <button onclick="batchSelected()">選択した番組を一括DL</button>
     <button onclick="batchAll()">全番組を一括DL</button>
+    <button id="hideDlBtn" onclick="toggleHideDownloaded()">DL済みを隠す</button>
     <span class="muted">一括DLは Stream 方式のみ (コピー回数は消費しません)。取得済み (同名+同サイズ) は「スキップ」と表示して飛ばします。</span>
   </div>
   <div id="recList"></div>
@@ -87,6 +88,15 @@ let selectedDeviceName = "";
 let pendingMove = null;
 let selectedJob = null;
 let lastRecordings = [];
+let hideDownloadedFlag = false;
+
+function toggleHideDownloaded() {
+  hideDownloadedFlag = !hideDownloadedFlag;
+  const b = document.getElementById("hideDlBtn");
+  b.textContent = hideDownloadedFlag ? "DL済みを表示する" : "DL済みを隠す";
+  b.classList.toggle("active", hideDownloadedFlag);
+  renderRecordings();
+}
 
 async function api(path, opts) {
   const res = await fetch(path, opts);
@@ -237,7 +247,7 @@ function recRow(r, idx) {
 
 function filteredEntries() {
   const term = document.getElementById("searchBox").value.trim();
-  const hideDl = document.getElementById("hideDownloaded").checked;
+  const hideDl = hideDownloadedFlag;
   return lastRecordings.map((r, idx) => [r, idx])
     .filter(([r]) => !term || r.title.includes(term) || (r.series || "").includes(term))
     .filter(([r]) => !hideDl || r.downloaded !== "yes");
