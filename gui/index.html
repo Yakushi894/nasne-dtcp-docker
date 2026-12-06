@@ -413,6 +413,7 @@ async function refreshJobs() {
     const data = await res.json();
     document.getElementById("jobList").innerHTML = data.jobs.map(j =>
       '<p><span class="badge ' + esc(j.status) + '">' + esc(j.status) + "</span> " +
+      (j.status === "queued" && j.queue_pos ? '<span class="badge queued">待機 ' + j.queue_pos + " 番目</span> " : "") +
       esc(j.created) + " [" + esc(j.kind) + "] " + esc(j.title) +
       ' <button onclick="viewJob(\'' + j.id + '\')">ログ</button></p>').join("") || '<p class="muted">ジョブなし</p>';
     if (selectedJob) viewJob(selectedJob, true);

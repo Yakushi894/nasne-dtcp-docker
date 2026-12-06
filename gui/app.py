@@ -507,6 +507,45 @@ def _load_persisted_jobs() -> None:
 _load_persisted_jobs()
 
 
+# ---------------------------------------------------------------- 転送キュー
+# nasne への転送 (stream / move / batch / credtest) は同時には走らせず、
+# 追加された順に1本ずつ実行する。後から来たジョブは queued のまま待機する。
+from queue import Queue as _JobQueue
+
+_job_queue: _JobQueue = _JobQueue()
+
+
+def _queue_worker() -> None:
+    while True:
+        fn, args = _job_queue.get()
+        try:
+            fn(*args)
+        except Exception:
+            pass
+        finally:
+            _job_queue.task_done()
+
+
+threading.Thread(target=_queue_worker, daemon=True).start()
+
+
+def _enqueue_job(job: Job, fn, args: tuple) -> None:
+    with jobs_lock:
+        pos = sum(1 for j in jobs.values() if j.status == "queued")
+    if pos > 1:
+        job.append_log(f"キュー待機: {pos} 番目です。前の転送が終わるまで待機します")
+    else:
+        job.append_log("キューに追加されました")
+    _job_queue.put((fn, args))
+
+
+def _queue_positions() -> dict:
+    with jobs_lock:
+        queued = sorted((j for j in jobs.values() if j.status == "queued"),
+                        key=lambda j: j.created)
+    return {j.id: i + 1 for i, j in enumerate(queued)}
+
+
 def _safe_filename(title: str, recording_id: str) -> str:
     base = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", title).strip()[:80] or "recording"
     rid = re.sub(r"[^A-Za-z0-9_.-]+", "_", recording_id)[:40]
@@ -758,10 +797,9 @@ async def create_job(body: JobBody):
         with jobs_lock:
             jobs[job.id] = job
         job.save_meta()
-        threading.Thread(target=_run_batch_job,
-                         args=(job, body.server, items, bool(body.folder_mode),
-                               str(body.folder_name or "")),
-                         daemon=True).start()
+        _enqueue_job(job, _run_batch_job,
+                     (job, body.server, items, bool(body.folder_mode),
+                      str(body.folder_name or "")))
         return {"job_id": job.id}
 
     if body.kind == "credtest":
@@ -773,7 +811,7 @@ async def create_job(body: JobBody):
         with jobs_lock:
             jobs[job.id] = job
         job.save_meta()
-        threading.Thread(target=_run_job, args=(job, argv, None), daemon=True).start()
+        _enqueue_job(job, _run_job, (job, argv, None))
         return {"job_id": job.id}
 
     if not body.recording_id:
@@ -807,7 +845,7 @@ async def create_job(body: JobBody):
     with jobs_lock:
         jobs[job.id] = job
     job.save_meta()
-    threading.Thread(target=_run_job, args=(job, argv, stdout_path), daemon=True).start()
+    _enqueue_job(job, _run_job, (job, argv, stdout_path))
     return {"job_id": job.id}
 
 
@@ -815,10 +853,12 @@ async def create_job(body: JobBody):
 async def list_jobs():
     with jobs_lock:
         items = list(jobs.values())
+    positions = _queue_positions()
     return {"jobs": [
         {"id": j.id, "kind": j.kind, "title": j.title, "status": j.status,
          "returncode": j.returncode, "created": j.created, "started": j.started,
-         "finished": j.finished, "filename": j.filename}
+         "finished": j.finished, "filename": j.filename,
+         "queue_pos": positions.get(j.id)}
         for j in reversed(items)
     ]}
 
@@ -833,6 +873,7 @@ async def get_job(job_id: str):
             "returncode": job.returncode, "created": job.created,
             "started": job.started, "finished": job.finished,
             "filename": job.filename, "log": list(job.log),
+            "queue_pos": _queue_positions().get(job.id),
             "progress": {
                 "size": job.progress_size,
                 "rate": job.progress_rate,
