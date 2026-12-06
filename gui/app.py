@@ -494,6 +494,9 @@ class Job:
         self.finished = None
         self.log: deque[str] = deque(maxlen=500)
         self.filename = None
+        # キュー表示用: 単体ジョブは recording_id、一括DL は対象の {id, title} 一覧
+        self.recording_id = None
+        self.items_info: list = []
         self._file_lock = threading.Lock()
         # 転送進捗 (stream / move / batch のみ。メモリ上のみで永続化しない)
         self.total_size = None
@@ -521,6 +524,7 @@ class Job:
                 "status": self.status, "returncode": self.returncode,
                 "created": self.created, "started": self.started,
                 "finished": self.finished, "filename": self.filename,
+                "recording_id": self.recording_id, "items_info": self.items_info,
             }
             tmp = self.meta_path.with_name(self.meta_path.name + ".tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -566,6 +570,9 @@ def _load_persisted_jobs() -> None:
         job.started = meta.get("started")
         job.finished = meta.get("finished")
         job.filename = meta.get("filename")
+        job.recording_id = meta.get("recording_id")
+        if isinstance(meta.get("items_info"), list):
+            job.items_info = meta["items_info"]
         try:
             lines = job.log_path.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
@@ -869,6 +876,7 @@ async def create_job(body: JobBody):
         if not items:
             raise HTTPException(status_code=400, detail="一括DLの対象がありません")
         job = Job("batch", f"一括DL {len(items)} 件")
+        job.items_info = [{"id": it["recording_id"], "title": it["title"]} for it in items]
         with jobs_lock:
             jobs[job.id] = job
         job.save_meta()
@@ -906,6 +914,7 @@ async def create_job(body: JobBody):
     if body.kind == "stream":
         filename = _safe_filename(body.title, body.recording_id)
         job = Job("stream", body.title)
+        job.recording_id = body.recording_id
         job.filename = filename
         job.total_size = total_size
         argv = base + ["stream", "--server", body.server, "--id", body.recording_id]
@@ -913,6 +922,7 @@ async def create_job(body: JobBody):
     else:  # move
         filename = _safe_filename(body.title, body.recording_id)
         job = Job("move", body.title)
+        job.recording_id = body.recording_id
         job.filename = filename
         job.total_size = total_size
         argv = base + ["move", filename, "--server", body.server, "--id", body.recording_id, "--yes"]
@@ -933,7 +943,8 @@ async def list_jobs():
         {"id": j.id, "kind": j.kind, "title": j.title, "status": j.status,
          "returncode": j.returncode, "created": j.created, "started": j.started,
          "finished": j.finished, "filename": j.filename,
-         "queue_pos": positions.get(j.id)}
+         "queue_pos": positions.get(j.id),
+         "recording_id": j.recording_id, "items_info": j.items_info}
         for j in reversed(items)
     ]}
 

@@ -22,6 +22,10 @@
   .dlbadge { background:#1f6f43; color:#fff; border-radius:3px; padding:0 5px; font-size:85%; white-space:nowrap; }
   .dlbadge.warn { background:#b45309; }
   .onairbadge { background:#b91c1c; color:#fff; border-radius:3px; padding:0 5px; font-size:85%; white-space:nowrap; }
+  .qbadge { background:#2563eb; color:#fff; border-radius:3px; padding:0 5px; font-size:85%; white-space:nowrap; }
+  .qbadge.wait { background:#6b7280; }
+  .qsum { border:1px solid #bbb; background:rgba(255,255,255,.72); padding:.45em .8em; }
+  body.dark .qsum { background:rgba(33,26,18,.88); border-color:#4a3a22; }
   #hideDlBtn.active, #hideOnAirBtn.active { background:#1f6f43; color:#fff; }
   #bgcanvas { position:fixed; inset:0; z-index:0; pointer-events:none; }
   .wrap { position:relative; z-index:1; }
@@ -116,6 +120,7 @@
   </div>
 
   <h2>ジョブ / コンソール</h2>
+  <div id="queueSummary"></div>
   <div id="jobList"></div>
   <div id="jobProgress" class="muted" style="margin:.3em 0"></div>
   <div id="console">ジョブを選択するとログを表示します。</div>
@@ -130,6 +135,8 @@ let selectedJob = null;
 let lastRecordings = [];
 let hideDownloadedFlag = false;
 let hideOnAirFlag = false;
+let recJobMap = {};
+let lastRecJobMapJson = "";
 
 function toggleHideDownloaded() {
   hideDownloadedFlag = !hideDownloadedFlag;
@@ -285,7 +292,9 @@ function recRow(r, idx) {
   const badge = r.downloaded === "yes" ? ' <span class="dlbadge">DL済</span>'
     : r.downloaded === "diff" ? ' <span class="dlbadge warn">DL済 (サイズ違い)</span>' : "";
   const onAir = r.on_air ? ' <span class="onairbadge">録画中</span>' : "";
-  return "<tr><td><input type=\"checkbox\" class=\"recCheck\" data-idx=\"" + idx + "\"></td><td>" + esc(r.title) + badge + onAir +
+  const q = recJobMap[r.id];
+  const qBadge = q ? ' <span class="qbadge ' + q.cls + '">' + esc(q.label) + "</span>" : "";
+  return "<tr><td><input type=\"checkbox\" class=\"recCheck\" data-idx=\"" + idx + "\"></td><td>" + esc(r.title) + badge + onAir + qBadge +
     "</td><td>" + esc(r.date ?? "不明") + "</td><td>" + esc(r.duration ?? "不明") +
     "</td><td>" + fmtSize(r.size) + "</td><td>" + (r.copies == null ? "不明" : esc(r.copies)) + "</td>" +
     '<td><button onclick="startStream(this)" data-id="' + esc(r.id) + '" data-title="' + esc(r.title) +
@@ -424,14 +433,69 @@ async function resetCredtestProgress() {
   refreshCredProgress();
 }
 
+function jobDisplayTitle(j) {
+  if (j.kind === "batch" && j.items_info && j.items_info.length) {
+    const names = j.items_info.slice(0, 3).map(x => x.title).join(" / ");
+    return "一括DL " + j.items_info.length + " 件 (" + names + (j.items_info.length > 3 ? " ほか" : "") + ")";
+  }
+  return j.title;
+}
+
+function buildRecJobMap(jobs) {
+  const m = {};
+  for (const j of jobs) {
+    if (j.status !== "running" && j.status !== "queued") continue;
+    const run = j.status === "running";
+    if ((j.kind === "stream" || j.kind === "move") && j.recording_id) {
+      m[j.recording_id] = run ? {label: "DL中", cls: "run"}
+        : {label: "待機 " + (j.queue_pos || "?") + " 番目", cls: "wait"};
+    } else if (j.kind === "batch") {
+      for (const it of (j.items_info || [])) {
+        m[it.id] = run ? {label: "一括DL中", cls: "run"}
+          : {label: "一括DL待機 " + (j.queue_pos || "?") + " 番目", cls: "wait"};
+      }
+    }
+  }
+  return m;
+}
+
+function renderQueueSummary(jobs) {
+  const el = document.getElementById("queueSummary");
+  const running = jobs.filter(j => j.status === "running");
+  const queued = jobs.filter(j => j.status === "queued")
+    .sort((a, b) => (a.queue_pos || 99) - (b.queue_pos || 99));
+  if (!running.length && !queued.length) { el.innerHTML = ""; return; }
+  let h = "";
+  if (running.length) h += "▶ 転送中: " + running.map(j => esc(jobDisplayTitle(j))).join(" / ");
+  if (queued.length) {
+    if (h) h += "<br>";
+    h += "⏳ 待機: " + queued.map(j => (j.queue_pos || "?") + ". " + esc(jobDisplayTitle(j))).join("　");
+  }
+  el.innerHTML = '<p class="qsum">' + h + "</p>";
+}
+
 async function refreshJobs() {
   try {
     const res = await api("/api/jobs");
     const data = await res.json();
+    renderQueueSummary(data.jobs);
+    recJobMap = buildRecJobMap(data.jobs);
+    const mapJson = JSON.stringify(recJobMap);
+    if (mapJson !== lastRecJobMapJson) {
+      lastRecJobMapJson = mapJson;
+      if (lastRecordings.length) {
+        const checked = [...document.querySelectorAll(".recCheck:checked")].map(c => c.dataset.idx);
+        renderRecordings();
+        checked.forEach(i => {
+          const c = document.querySelector('.recCheck[data-idx="' + i + '"]');
+          if (c) c.checked = true;
+        });
+      }
+    }
     document.getElementById("jobList").innerHTML = data.jobs.map(j =>
       '<p><span class="badge ' + esc(j.status) + '">' + esc(j.status) + "</span> " +
       (j.status === "queued" && j.queue_pos ? '<span class="badge queued">待機 ' + j.queue_pos + " 番目</span> " : "") +
-      esc(j.created) + " [" + esc(j.kind) + "] " + esc(j.title) +
+      esc(j.created) + " [" + esc(j.kind) + "] " + esc(jobDisplayTitle(j)) +
       ' <button onclick="viewJob(\'' + j.id + '\')">ログ</button></p>').join("") || '<p class="muted">ジョブなし</p>';
     if (selectedJob) viewJob(selectedJob, true);
   } catch (e) { /* ignore */ }
