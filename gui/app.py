@@ -215,6 +215,8 @@ def _serialize_recording(r) -> dict:
         "series": series_name(r.title or ""),
         "date": getattr(r, "date", None),
         "duration": getattr(r, "duration", None),
+        "scheduled_start": getattr(r, "scheduled_start_time", None),
+        "scheduled_end": getattr(r, "scheduled_end_time", None),
         "channel": getattr(r, "channel_name", None),
         "size": size,
         "copies": copies,
@@ -367,6 +369,79 @@ def _annotate_downloaded(items: list) -> list:
     return out
 
 
+# ---------------------------------------------------------------- 放送中判定
+# 録画中 (放送中) の番組は DL しても途中までしか取れないため、判定して
+# UI でバッジ表示・非表示・一括DL除外できるようにする。
+# 判定材料: 予約の開始/終了時刻 (scheduled_*) があればそれを、
+# 無ければ 放送開始 (date) + 長さ (duration) を使う。時刻が無タイムゾーンの
+# 場合は nasne のローカル時刻 = JST として解釈する。
+from datetime import datetime, timedelta, timezone
+
+try:
+    from zoneinfo import ZoneInfo
+
+    _JST = ZoneInfo("Asia/Tokyo")
+except Exception:  # pragma: no cover
+    _JST = timezone(timedelta(hours=9))
+
+
+def _parse_dt(s):
+    if not s:
+        return None
+    s = str(s).strip()
+    dt = None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y%m%dT%H%M%S",
+                    "%Y-%m-%dT%H:%M", "%Y/%m/%d %H:%M:%S"):
+            try:
+                dt = datetime.strptime(s, fmt)
+                break
+            except ValueError:
+                continue
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_JST)
+    return dt
+
+
+def _parse_duration(s):
+    if not s:
+        return None
+    s = str(s).strip()
+    m = re.match(r"^(?:(\d+):)?([0-5]?\d):([0-5]\d)(?:\.\d+)?$", s)
+    if m:
+        return int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+    if s.isdigit():
+        return int(s)
+    return None
+
+
+def _on_air(rec: dict, now: datetime):
+    ss = _parse_dt(rec.get("scheduled_start"))
+    se = _parse_dt(rec.get("scheduled_end"))
+    if ss is not None and se is not None:
+        return ss <= now < se
+    start = _parse_dt(rec.get("date"))
+    dur = _parse_duration(rec.get("duration"))
+    if start is not None and dur is not None:
+        # duration が「経過時間」で返る機器でも拾えるよう終了側に余裕を持たせる
+        return start <= now < start + timedelta(seconds=dur + 180)
+    return None
+
+
+def _annotate_on_air(items: list) -> list:
+    now = datetime.now(timezone.utc)
+    out = []
+    for it in items:
+        it = dict(it)
+        it["on_air"] = _on_air(it, now)
+        out.append(it)
+    return out
+
+
 @app.get("/api/recordings")
 async def recordings(server: str, force: int = 0):
     cache = _load_rec_cache()
@@ -375,7 +450,7 @@ async def recordings(server: str, force: int = 0):
         # 前回取得から 60 秒以上空いていれば裏で最新化する
         if int(time.time()) - int(entry.get("fetched_epoch") or 0) > 60:
             _background_refresh_recordings(server)
-        return {"recordings": _annotate_downloaded(entry.get("recordings") or []),
+        return {"recordings": _annotate_on_air(_annotate_downloaded(entry.get("recordings") or [])),
                 "error": None, "source": "cache",
                 "fetched_at": entry.get("fetched_at"),
                 "refreshing": server in _rec_refreshing}
@@ -387,7 +462,7 @@ async def recordings(server: str, force: int = 0):
                      "fetched_epoch": int(time.time()),
                      "recordings": items}
     _save_rec_cache(cache)
-    return {"recordings": _annotate_downloaded(items), "error": None,
+    return {"recordings": _annotate_on_air(_annotate_downloaded(items)), "error": None,
             "source": "live", "fetched_at": cache[server]["fetched_at"],
             "refreshing": False}
 
