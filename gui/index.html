@@ -22,10 +22,37 @@
   .dlbadge { background:#1f6f43; color:#fff; border-radius:3px; padding:0 5px; font-size:85%; white-space:nowrap; }
   .dlbadge.warn { background:#b45309; }
   #hideDlBtn.active { background:#1f6f43; color:#fff; }
+  #bgcanvas { position:fixed; inset:0; z-index:0; pointer-events:none; }
+  .wrap { position:relative; z-index:1; }
+  details.settings { border:1px solid #bbb; padding:.4em 1em 1em; margin:.5em 0; background:rgba(255,255,255,.72); }
+  details.settings summary { cursor:pointer; font-size:1.05em; font-weight:bold; padding:.3em 0; }
+  #nodeLabel { position:fixed; right:.7em; bottom:.5em; z-index:2; font-family:monospace; font-size:.8em; color:#888; }
+  .headrow { display:flex; justify-content:space-between; align-items:center; }
+  body.dark { background:#16120d; color:#e9dfcd; }
+  body.dark h2 { border-bottom-color:#b35c00; }
+  body.dark table { background:rgba(33,26,18,.88); }
+  body.dark th, body.dark td { border-color:#4a3a22; }
+  body.dark th { background:#2c2317; }
+  body.dark tr td[colspan="7"] { background:#2c2317 !important; }
+  body.dark button { background:#2c2317; color:#e9dfcd; border:1px solid #6b5322; }
+  body.dark button.move { background:#4a2323; }
+  body.dark #hideDlBtn.active { background:#b35c00; color:#fff; }
+  body.dark input[type="text"], body.dark input[type="password"], body.dark select { background:#171310; color:#e9dfcd; border:1px solid #6b5322; }
+  body.dark .muted { color:#a08c66; }
+  body.dark .warn { background:#2a2113; border-color:#8a6d1f; color:#e9dfcd; }
+  body.dark #confirmBox { background:#2c1717; border-color:#7a3a3a; }
+  body.dark #loginBox { border-color:#6b5322; }
+  body.dark details.settings { background:rgba(33,26,18,.85); border-color:#4a3a22; }
+  body.dark .err { color:#ff8080; } body.dark .ok { color:#7dd87d; }
+  body.dark #nodeLabel { color:#ff9e3d; }
+  body.dark a { color:#ff9e3d; }
 </style>
 </head>
 <body>
-<h1>nasne-dtcp GUI</h1>
+<canvas id="bgcanvas"></canvas>
+<div class="wrap">
+<div class="headrow"><h1>nasne-dtcp GUI</h1><span><button id="themeBtn" onclick="toggleTheme()">ブラックテーマ</button></span></div>
+<div id="nodeLabel">NODES: 88</div>
 <div id="banner"></div>
 
 <div id="loginBox">
@@ -36,7 +63,8 @@
 </div>
 
 <div id="main" style="display:none">
-  <h2>設定</h2>
+  <details class="settings" id="settingsPanel">
+  <summary>設定</summary>
   <div id="statusBox">読み込み中…</div>
   <p>
     credentials 候補 (<span class="muted">/data/candidates/*.env、ファイル名のみ表示</span>):
@@ -46,6 +74,15 @@
     <span class="muted">選択中の機器に対して、通常保存と同じ実 Stream で判定します (データが流れ始めたら成功、コピー回数は消費しません)。Move は使いません。</span><br>
     <span id="credProgress" class="muted">総当たり進捗: -</span>
   </p>
+  <p>背景ノード数:
+    <select id="nodeCountSel" onchange="changeNodeCount()">
+      <option value="44">少ない (44)</option>
+      <option value="88">中 (88)</option>
+      <option value="160">多い (160)</option>
+    </select>
+    <span class="muted">背景のノードアニメーションの密度です</span>
+  </p>
+  </details>
 
   <h2>機器</h2>
   <p><button onclick="discover()">機器を発見する</button> <span id="discMsg"></span></p>
@@ -80,6 +117,7 @@
   <div id="jobList"></div>
   <div id="jobProgress" class="muted" style="margin:.3em 0"></div>
   <div id="console">ジョブを選択するとログを表示します。</div>
+</div>
 </div>
 
 <script>
@@ -412,6 +450,96 @@ async function viewJob(id, quiet) {
   el.scrollTop = el.scrollHeight;
 }
 
+// ---- テーマ / 背景ノード / 設定パネル (Excel横断検索と同系統の実装)
+function applyTheme(t) {
+  document.body.classList.toggle("dark", t === "black");
+  try { localStorage.setItem("nasne_theme", t); } catch (e) {}
+  document.getElementById("themeBtn").textContent = t === "black" ? "ライトテーマ" : "ブラックテーマ";
+}
+function toggleTheme() {
+  applyTheme(document.body.classList.contains("dark") ? "light" : "black");
+}
+const BG_PALS = {
+  light: {n:"100,116,139", l:"100,116,139", na:0.55, la:0.30},
+  black: {n:"255,150,40", l:"255,120,20", na:0.80, la:0.42}
+};
+let bgNodes = [], bgCtx = null, bgW = 0, bgH = 0;
+function bgResize() {
+  const cv = document.getElementById("bgcanvas");
+  if (cv) { bgW = cv.width = window.innerWidth; bgH = cv.height = window.innerHeight; }
+}
+function bgInit() {
+  const cv = document.getElementById("bgcanvas");
+  if (!cv) return;
+  bgCtx = cv.getContext("2d");
+  bgResize();
+  let n = 88;
+  try { n = parseInt(localStorage.getItem("nasne_nodes") || "88", 10) || 88; } catch (e) {}
+  bgNodes = [];
+  for (let i = 0; i < n; i++) {
+    bgNodes.push({x: Math.random() * bgW, y: Math.random() * bgH,
+                  vx: (Math.random() - 0.5) * 0.3, vy: (Math.random() - 0.5) * 0.3,
+                  g: Math.random() < 0.08});
+  }
+  document.getElementById("nodeLabel").textContent = "NODES: " + n;
+  const sel = document.getElementById("nodeCountSel");
+  if (sel) sel.value = String(n);
+}
+function bgTick() {
+  if (bgCtx) {
+    const P = document.body.classList.contains("dark") ? BG_PALS.black : BG_PALS.light;
+    const LINK = 130;
+    bgCtx.clearRect(0, 0, bgW, bgH);
+    let i, j, a, b, dx, dy, d;
+    for (i = 0; i < bgNodes.length; i++) {
+      a = bgNodes[i]; a.x += a.vx; a.y += a.vy;
+      if (a.x < 0) a.x += bgW; if (a.x > bgW) a.x -= bgW;
+      if (a.y < 0) a.y += bgH; if (a.y > bgH) a.y -= bgH;
+    }
+    for (i = 0; i < bgNodes.length; i++) for (j = i + 1; j < bgNodes.length; j++) {
+      a = bgNodes[i]; b = bgNodes[j];
+      dx = a.x - b.x; dy = a.y - b.y; d = Math.sqrt(dx * dx + dy * dy);
+      if (d < LINK) {
+        bgCtx.strokeStyle = "rgba(" + P.l + "," + (P.la * (1 - d / LINK)).toFixed(3) + ")";
+        bgCtx.lineWidth = 1;
+        bgCtx.beginPath(); bgCtx.moveTo(a.x, a.y); bgCtx.lineTo(b.x, b.y); bgCtx.stroke();
+      }
+    }
+    for (i = 0; i < bgNodes.length; i++) {
+      a = bgNodes[i];
+      bgCtx.fillStyle = a.g ? "rgba(110,220,130," + P.na + ")" : "rgba(" + P.n + "," + P.na + ")";
+      bgCtx.beginPath(); bgCtx.arc(a.x, a.y, 1.6, 0, 6.2832); bgCtx.fill();
+    }
+  }
+  requestAnimationFrame(bgTick);
+}
+function changeNodeCount() {
+  const v = document.getElementById("nodeCountSel").value;
+  try { localStorage.setItem("nasne_nodes", v); } catch (e) {}
+  bgInit();
+}
+function initUi() {
+  let theme = "light";
+  try { theme = localStorage.getItem("nasne_theme") || "light"; } catch (e) {}
+  applyTheme(theme);
+  bgInit();
+  requestAnimationFrame(bgTick);
+  const panel = document.getElementById("settingsPanel");
+  if (panel) {
+    let open = true;
+    try {
+      const saved = localStorage.getItem("nasne_settings_open");
+      if (saved !== null) open = saved === "1";
+    } catch (e) {}
+    panel.open = open;
+    panel.addEventListener("toggle", () => {
+      try { localStorage.setItem("nasne_settings_open", panel.open ? "1" : "0"); } catch (e) {}
+    });
+  }
+}
+window.addEventListener("resize", bgResize);
+
+initUi();
 init();
 setInterval(refreshJobs, 2000);
 </script>
