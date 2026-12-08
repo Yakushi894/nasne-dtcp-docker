@@ -26,7 +26,7 @@
   .qbadge.wait { background:#6b7280; }
   .qsum { border:1px solid #bbb; background:rgba(255,255,255,.72); padding:.45em .8em; }
   body.dark .qsum { background:rgba(33,26,18,.88); border-color:#4a3a22; }
-  #hideDlBtn.active, #hideOnAirBtn.active { background:#1f6f43; color:#fff; }
+  #hideDlBtn.active, #hideOnAirBtn.active, #hideUnknownBtn.active { background:#1f6f43; color:#fff; }
   #bgcanvas { position:fixed; inset:0; z-index:0; pointer-events:none; }
   .wrap { position:relative; z-index:1; }
   details.settings { border:1px solid #bbb; padding:.4em 1em 1em; margin:.5em 0; background:rgba(255,255,255,.72); }
@@ -41,7 +41,7 @@
   body.dark tr td[colspan="7"] { background:#2c2317 !important; }
   body.dark button { background:#2c2317; color:#e9dfcd; border:1px solid #6b5322; }
   body.dark button.move { background:#4a2323; }
-  body.dark #hideDlBtn.active, body.dark #hideOnAirBtn.active { background:#b35c00; color:#fff; }
+  body.dark #hideDlBtn.active, body.dark #hideOnAirBtn.active, body.dark #hideUnknownBtn.active { background:#b35c00; color:#fff; }
   body.dark input[type="text"], body.dark input[type="password"], body.dark select { background:#171310; color:#e9dfcd; border:1px solid #6b5322; }
   body.dark .muted { color:#a08c66; }
   body.dark .warn { background:#2a2113; border-color:#8a6d1f; color:#e9dfcd; }
@@ -104,8 +104,10 @@
     <label><input type="checkbox" id="folderMode"> 一括DLでシリーズフォルダに分ける</label><br>
     <button onclick="batchSelected()">選択した番組を一括DL</button>
     <button onclick="batchAll()">全番組を一括DL</button>
+    <button onclick="batchUndownloaded()">未DLを一括DL</button>
     <button id="hideDlBtn" onclick="toggleHideDownloaded()">DL済みを隠す</button>
-    <button id="hideOnAirBtn" onclick="toggleHideOnAir()">録画中を隠す</button>
+    <button id="hideOnAirBtn" onclick="toggleHideOnAir()">放送中を隠す</button>
+    <button id="hideUnknownBtn" class="active" onclick="toggleHideUnknown()">不明を表示する</button>
     <span class="muted">一括DLは Stream 方式のみ (コピー回数は消費しません)。取得済み (同名+同サイズ) は「スキップ」と表示して飛ばします。</span>
   </div>
   <div id="recList"></div>
@@ -135,6 +137,7 @@ let selectedJob = null;
 let lastRecordings = [];
 let hideDownloadedFlag = false;
 let hideOnAirFlag = false;
+let hideUnknownFlag = true;
 let recJobMap = {};
 let lastRecJobMapJson = "";
 
@@ -149,8 +152,20 @@ function toggleHideDownloaded() {
 function toggleHideOnAir() {
   hideOnAirFlag = !hideOnAirFlag;
   const b = document.getElementById("hideOnAirBtn");
-  b.textContent = hideOnAirFlag ? "録画中を表示する" : "録画中を隠す";
+  b.textContent = hideOnAirFlag ? "放送中を表示する" : "放送中を隠す";
   b.classList.toggle("active", hideOnAirFlag);
+  renderRecordings();
+}
+
+function isUnknown(r) {
+  return r.date == null && r.duration == null && r.size == null && r.copies == null;
+}
+
+function toggleHideUnknown() {
+  hideUnknownFlag = !hideUnknownFlag;
+  const b = document.getElementById("hideUnknownBtn");
+  b.textContent = hideUnknownFlag ? "不明を表示する" : "不明を隠す";
+  b.classList.toggle("active", hideUnknownFlag);
   renderRecordings();
 }
 
@@ -291,7 +306,7 @@ function startRecPolling() {
 function recRow(r, idx) {
   const badge = r.downloaded === "yes" ? ' <span class="dlbadge">DL済</span>'
     : r.downloaded === "diff" ? ' <span class="dlbadge warn">DL済 (サイズ違い)</span>' : "";
-  const onAir = r.on_air ? ' <span class="onairbadge">録画中</span>' : "";
+  const onAir = r.on_air ? ' <span class="onairbadge">放送中</span>' : "";
   const q = recJobMap[r.id];
   const qBadge = q ? ' <span class="qbadge ' + q.cls + '">' + esc(q.label) + "</span>" : "";
   return "<tr><td><input type=\"checkbox\" class=\"recCheck\" data-idx=\"" + idx + "\"></td><td>" + esc(r.title) + badge + onAir + qBadge +
@@ -310,7 +325,8 @@ function filteredEntries() {
   return lastRecordings.map((r, idx) => [r, idx])
     .filter(([r]) => !term || r.title.includes(term) || (r.series || "").includes(term))
     .filter(([r]) => !hideDl || r.downloaded !== "yes")
-    .filter(([r]) => !hideOnAirFlag || !r.on_air);
+    .filter(([r]) => !hideOnAirFlag || !r.on_air)
+    .filter(([r]) => !hideUnknownFlag || !isUnknown(r));
 }
 
 function renderRecordings() {
@@ -358,7 +374,7 @@ function startBatch(items, folderMode, folderName) {
   const onAirIds = new Set(lastRecordings.filter(r => r.on_air).map(r => r.id));
   const skipped = items.filter(it => onAirIds.has(it.recording_id)).length;
   items = items.filter(it => !onAirIds.has(it.recording_id));
-  if (skipped) alert("録画中の番組 " + skipped + " 件は一括DLから除外しました (録画が終わってからDLしてください)");
+  if (skipped) alert("放送中の番組 " + skipped + " 件は一括DLから除外しました (放送が終わってからDLしてください)");
   if (!items.length) { alert("対象の番組がありません"); return; }
   postJob({kind: "batch", server: selectedServer, items: items,
            folder_mode: !!folderMode, folder_name: folderName || ""});
@@ -369,6 +385,10 @@ function batchSelected() {
 }
 function batchAll() {
   startBatch(lastRecordings.map(toItem), document.getElementById("folderMode").checked);
+}
+function batchUndownloaded() {
+  startBatch(lastRecordings.filter(r => !r.downloaded && !isUnknown(r)).map(toItem),
+             document.getElementById("folderMode").checked);
 }
 function batchSeries(btn) {
   const name = btn.dataset.series;
