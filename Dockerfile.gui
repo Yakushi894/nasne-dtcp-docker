@@ -5,7 +5,10 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ffmpeg \
  && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir pydtcpip==1.0.3 fastapi uvicorn
+# pydtcpip は 2026-12-15 に PyPI / GitHub から消滅したため、公開済みイメージから
+# 抜き出した無変更の 1.0.3 (MIT) を vendor/ の wheel から入れる (依存のみ PyPI)
+COPY vendor/pydtcpip-1.0.3-py3-none-any.whl /tmp/
+RUN pip install --no-cache-dir /tmp/pydtcpip-1.0.3-py3-none-any.whl fastapi uvicorn
 
 COPY gui/ /app/gui/
 WORKDIR /app

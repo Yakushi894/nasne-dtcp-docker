@@ -95,6 +95,10 @@ Move は nasne 側の **コピー回数を1回消費** し、最後の Move で�
 3. 判定は **pydtcpip CLI の実 Stream** で行います（候補を一時的に `credentials.env` として配置し、復号データが流れ始めたら成功）。認証が通った候補が自動で `data/credentials.env` に採用されます。全滅の場合は `credentials.env` を変更しません
 4. 候補ファイルの追加・入れ替えにコンテナの再起動は不要です（画面を開くたび・ジョブ開始時に読み直します）
 
+## GUI 1.0.17 の機能
+
+- **pydtcpip の同梱化（重要）**：pydtcpip が PyPI と GitHub の両方から削除されたことを確認しました（2026-12-15 時点でどちらも 404）。このままでは新規ビルドができなくなるため、**公開済みイメージ (1.0.16) の中に入っていた pydtcpip 1.0.3 を無変更で抜き出し、wheel 形式で `vendor/` に同梱**しました。以後のビルドは同梱 wheel から入ります（依存パッケージのみ PyPI から取得）。pydtcpip は MIT ライセンスで、ライセンス文は wheel 内の `pydtcpip-1.0.3.dist-info/licenses/License.txt` に含まれています。コードの改変は一切していません
+
 ## GUI 1.0.16 の機能
 
 - **表記変更**：「録画中」バッジ／ボタンを「放送中」に変更しました（判定・動作は 1.0.13 から変更なし）
@@ -155,6 +159,6 @@ Move は nasne 側の **コピー回数を1回消費** し、最後の Move で�
 
 ## クレジット・ライセンス
 
-- 本キットは [pydtcpip](https://github.com/tsukumijima/pydtcpip)（MIT License）を利用しています。pydtcpip 本体は同梱しておらず、Docker イメージのビルド時に pip でインストールされます
+- 本キットは [pydtcpip](https://github.com/tsukumijima/pydtcpip)（MIT License）を利用しています。2026-12-15 に配布元（PyPI / GitHub）が削除されたため、1.0.17 以降は公開済みイメージから抜き出した **無変更の pydtcpip 1.0.3 を wheel 形式で同梱**し、ビルド時はその wheel からインストールします（ライセンス文は wheel 内に含まれています）
 - 本キット自体のライセンスは MIT License です（[LICENSE](LICENSE) を参照）
 - nasne はソニー・インタラクティブエンタテインメントの商標です。本キットは非公式の個人プロジェクトであり、各社とは関係ありません
